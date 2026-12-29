@@ -110,11 +110,16 @@ test('working detects same-size edits with minimal stat config and paths hidden 
   repo.git(['config', 'core.ignoreStat', 'true']);
   repo.git(['update-index', '--assume-unchanged', '--', 'assumed.ts']);
   repo.git(['update-index', '--skip-worktree', '--', 'sparse.ts']);
-  // Git builds without nanosecond stat support still see a different ctime second.
-  await delay(1100);
+  // On POSIX, Git builds without nanosecond stat support can still see a different ctime second.
+  if (process.platform !== 'win32') await delay(1100);
   writeFileSync(statPath, 'new\n');
-  utimesSync(statPath, at, at + 0.625);
-  if (process.platform !== 'win32') assert.equal(repo.git(['diff', '--raw', 'HEAD', '--', 'stat.ts']), '');
+  if (process.platform === 'win32') {
+    // Git for Windows can miss subsecond mtimes, and an in-place write preserves creation time.
+    utimesSync(statPath, at, at + 2);
+  } else {
+    utimesSync(statPath, at, at + 0.625);
+    assert.equal(repo.git(['diff', '--raw', 'HEAD', '--', 'stat.ts']), '');
+  }
   for (const path of ['assumed.ts', 'sparse.ts']) writeFileSync(join(repo.root, path), 'new\n');
   const source = await createSource(repo.root, { mode: 'working' });
   assert.deepEqual((await source.diff()).map(file => [file.path, renderDiff(file)]),

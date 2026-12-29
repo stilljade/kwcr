@@ -93,7 +93,12 @@ test('1. fetchBalance emits zero unhandledRejection on timeout and deepseek boun
     apiKey: 'fixture-key',
     timeoutMs: 25,
     fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
-      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')), { once: true });
+      // Unlike a socket, this mock won't keep the event loop alive for AbortSignal.timeout.
+      const keepAlive = setTimeout(() => {}, 5_000);
+      init?.signal?.addEventListener('abort', () => {
+        clearTimeout(keepAlive);
+        reject(init.signal?.reason ?? new Error('aborted'));
+      }, { once: true });
     }),
   });
   await assert.rejects(
