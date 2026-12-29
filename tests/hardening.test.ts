@@ -544,7 +544,8 @@ test('8. config ignores empty-string DEEPSEEK_* env vars and accepts macOS /tmp 
 });
 
 test('range and staged diff isolate oversized text, preserve batch paths, and flag missing text hunks', async t => {
-  const normal = Array.from({ length: 112 }, (_, i) => `src/正常 "file" ${i}.ts`);
+  const quote = process.platform === 'win32' ? "'" : '"';
+  const normal = Array.from({ length: 112 }, (_, i) => `src/正常 ${quote}file${quote} ${i}.ts`);
   const base = Object.fromEntries(normal.map((path, i) => [path, `export const value = ${i};\n`]));
   const head = Object.fromEntries(normal.map((path, i) => [path, `export const value = ${i + 1000};\n`]));
   const giant = 'ordinary text without a generation marker\n'.repeat(150_000);
