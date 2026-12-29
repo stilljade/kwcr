@@ -1,0 +1,102 @@
+{
+  "group": "large_diff",
+  "findings": [
+    {
+      "category": "concurrency_idempotency",
+      "severity": "P0",
+      "trigger": {
+        "path": "packages/svc_38/deposit_credit.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 3
+      },
+      "altTriggers": [
+        {
+          "path": "packages/svc_38/deposit_credit.ts",
+          "side": "base",
+          "startLine": 2,
+          "endLine": 3
+        }
+      ],
+      "impact": {
+        "path": "packages/svc_38/deposit_credit.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 3
+      },
+      "altImpacts": [
+        {
+          "path": "packages/svc_38/deposit_route.ts",
+          "side": "head",
+          "startLine": 2,
+          "endLine": 2
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "idempoten",
+          "duplicate",
+          "conflict",
+          "repeat",
+          "double",
+          "retry",
+          "deposit_keys",
+          "幂等",
+          "重复",
+          "并发",
+          "重试",
+          "多次"
+        ],
+        [
+          "deposit",
+          "wallet",
+          "balance",
+          "credit",
+          "充值",
+          "入账",
+          "钱包",
+          "余额"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    },
+    {
+      "category": "schema_gray_compat",
+      "severity": "P1",
+      "trigger": {
+        "path": "migrations/057_customer_accounts.sql",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "impact": {
+        "path": "packages/svc_57/customer_tier_reader.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "requiredRootCauseTerms": [
+        [
+          "drop",
+          "legacy_tier_code",
+          "删除",
+          "移除"
+        ],
+        [
+          "select",
+          "read",
+          "query",
+          "compat",
+          "rollout",
+          "customer_tier_reader",
+          "读取",
+          "查询",
+          "旧",
+          "灰度",
+          "兼容"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

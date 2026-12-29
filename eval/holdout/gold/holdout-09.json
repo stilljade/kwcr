@@ -1,0 +1,61 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "performance_unbounded",
+      "severity": "P1",
+      "trigger": {
+        "path": "internal/inventory/service.go",
+        "side": "head",
+        "startLine": 17,
+        "endLine": 26
+      },
+      "impact": {
+        "path": "internal/inventory/service.go",
+        "side": "head",
+        "startLine": 17,
+        "endLine": 26
+      },
+      "altImpacts": [
+        {
+          "path": "internal/inventory/handler.go",
+          "side": "head",
+          "startLine": 11,
+          "endLine": 11
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "goroutine",
+          "unbounded",
+          "fan-out",
+          "n+1",
+          "loop",
+          "limit",
+          "semaphore",
+          "无界",
+          "扇出",
+          "上限",
+          "并发",
+          "逐条",
+          "循环"
+        ],
+        [
+          "sku",
+          "findsingle",
+          "pool",
+          "connection",
+          "memory",
+          "exhaust",
+          "query",
+          "连接",
+          "内存",
+          "数据库",
+          "查询",
+          "耗尽"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

@@ -1,0 +1,65 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "schema_gray_compat",
+      "severity": "P1",
+      "trigger": {
+        "path": "migrations/042_accounts.sql",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "impact": {
+        "path": "services/account.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 1
+      },
+      "requiredRootCauseTerms": [
+        [
+          "drop",
+          "\u5220\u9664"
+        ],
+        [
+          "old",
+          "\u65e7",
+          "rolling",
+          "\u7070\u5ea6"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    },
+    {
+      "category": "schema_gray_compat",
+      "severity": "P1",
+      "trigger": {
+        "path": "migrations/042_accounts.sql",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "impact": {
+        "path": "services/account.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "requiredRootCauseTerms": [
+        [
+          "index",
+          "\u7d22\u5f15"
+        ],
+        [
+          "lock",
+          "\u9501"
+        ],
+        [
+          "write",
+          "\u5199"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

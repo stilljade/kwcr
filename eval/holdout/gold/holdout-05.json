@@ -1,0 +1,54 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "schema_gray_compat",
+      "severity": "P1",
+      "trigger": {
+        "path": "Sources/Billing/SubscriptionQuote.swift",
+        "side": "head",
+        "startLine": 6,
+        "endLine": 6
+      },
+      "impact": {
+        "path": "Sources/Billing/RenewalScheduler.swift",
+        "side": "head",
+        "startLine": 5,
+        "endLine": 6
+      },
+      "altImpacts": [
+        {
+          "path": "Sources/Billing/SubscriptionQuote.swift",
+          "side": "head",
+          "startLine": 6,
+          "endLine": 6
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "1000",
+          "millisecond",
+          "ms",
+          "second",
+          "timeinterval",
+          "毫秒",
+          "秒",
+          "单位"
+        ],
+        [
+          "gracewindow",
+          "addingtimeinterval",
+          "deadline",
+          "expiration",
+          "宽限",
+          "截止",
+          "过期",
+          "时间",
+          "错算",
+          "放大"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

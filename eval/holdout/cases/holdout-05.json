@@ -1,0 +1,10 @@
+{
+  "base": {
+    "Sources/Billing/SubscriptionQuote.swift": "import Foundation\npublic struct Plan { public let code: String; public let graceDays: Int }\npublic struct SubscriptionQuote {\n  public init() {}\n  public func graceWindow(for plan: Plan) -> Int {\n    return plan.graceDays * 86_400\n  }\n}\n",
+    "Sources/Billing/RenewalScheduler.swift": "import Foundation\npublic struct RenewalScheduler {\n  private let quote = SubscriptionQuote()\n  public func expirationDeadline(anchor: Date, plan: Plan) -> Date {\n    let windowSeconds = quote.graceWindow(for: plan)\n    return anchor.addingTimeInterval(TimeInterval(windowSeconds))\n  }\n}\n"
+  },
+  "head": {
+    "Sources/Billing/SubscriptionQuote.swift": "import Foundation\npublic struct Plan { public let code: String; public let graceDays: Int }\npublic struct SubscriptionQuote {\n  public init() {}\n  public func graceWindow(for plan: Plan) -> Int {\n    return plan.graceDays * 86_400 * 1000\n  }\n}\n",
+    "Sources/Billing/RenewalScheduler.swift": "import Foundation\npublic struct RenewalScheduler {\n  private let quote = SubscriptionQuote()\n  public func expirationDeadline(anchor: Date, plan: Plan) -> Date {\n    let windowSeconds = quote.graceWindow(for: plan)\n    return anchor.addingTimeInterval(TimeInterval(windowSeconds))\n  }\n}\n"
+  }
+}

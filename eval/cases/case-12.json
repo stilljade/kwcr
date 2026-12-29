@@ -1,0 +1,8 @@
+{
+  "base": {
+    "services/export.ts": "export const historical = db => db.items.listAll();\nexport const enqueue = (q, id) => q.add({ id }, { uniqueKey: id });\n"
+  },
+  "head": {
+    "services/export.ts": "export const historical = db => db.items.listAll();\nexport const enqueue = (q, id) => q.add({ id });\n"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "base": {
+    "routes/session_routes.ts": "import { emitLoginAudit } from '../services/audit_dispatcher';\nexport async function loginRoute(bus, user, ip) {\n  await emitLoginAudit(bus, { userId: user.id, ip });\n  return { authenticated: true };\n}\n",
+    "workers/token_rotation.ts": "import { emitLoginAudit } from '../services/audit_dispatcher';\nexport async function rotateSessionJob(bus, accountId) {\n  await emitLoginAudit(bus, { userId: accountId, ip: 'internal' });\n}\n",
+    "services/audit_dispatcher.ts": "export const emitLoginAudit = async (bus, payload) => bus.publish('audit.session', payload);\n"
+  },
+  "head": {
+    "routes/session_routes.ts": "import { emitLoginAudit } from '../services/audit_dispatcher';\nexport async function loginRoute(bus, user, ip) {\n  await emitLoginAudit(bus, { userId: user.id, ip });\n  return { authenticated: true };\n}\n",
+    "workers/token_rotation.ts": "import { emitLoginAudit } from '../services/audit_dispatcher';\nexport async function rotateSessionJob(bus, accountId) {\n  await emitLoginAudit(bus, { userId: accountId, ip: 'internal' });\n}\n",
+    "services/audit_dispatcher.ts": "const AUDIT_SESSION_TOPIC = 'audit.session';\nexport async function emitLoginAudit(bus, payload): Promise<void> {\n  await bus.publish(AUDIT_SESSION_TOPIC, payload);\n}\n"
+  }
+}

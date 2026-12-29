@@ -1,0 +1,10 @@
+{
+  "base": {
+    "internal/webhook/dispatcher.go": "package webhook\nimport \"context\"\ntype Dispatcher struct { sender *Sender }\nfunc (d *Dispatcher) NotifyOrderPaid(ctx context.Context, target string, body []byte) error {\n\treturn d.sender.Deliver(ctx, target, body)\n}\n",
+    "internal/webhook/sender.go": "package webhook\nimport (\n\t\"bytes\"\n\t\"context\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"time\"\n)\ntype Sender struct { client *http.Client }\nfunc NewSender() *Sender { return &Sender{client: &http.Client{}} }\nfunc (s *Sender) Deliver(ctx context.Context, target string, payload []byte) error {\n\treqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)\n\tdefer cancel()\n\treq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, bytes.NewReader(payload))\n\tif err != nil { return err }\n\tresp, err := s.client.Do(req)\n\tif err != nil { return err }\n\tdefer resp.Body.Close()\n\tif resp.StatusCode >= 300 { return fmt.Errorf(\"remote status %d\", resp.StatusCode) }\n\treturn nil\n}\n"
+  },
+  "head": {
+    "internal/webhook/dispatcher.go": "package webhook\nimport \"context\"\ntype Dispatcher struct { sender *Sender }\nfunc (d *Dispatcher) NotifyOrderPaid(ctx context.Context, target string, body []byte) error {\n\treturn d.sender.Deliver(ctx, target, body)\n}\n",
+    "internal/webhook/sender.go": "package webhook\nimport (\n\t\"bytes\"\n\t\"context\"\n\t\"fmt\"\n\t\"net/http\"\n\t\"time\"\n)\ntype Sender struct { client *http.Client }\nfunc NewSender() *Sender { return &Sender{client: &http.Client{}} }\nfunc (s *Sender) Deliver(ctx context.Context, target string, payload []byte) error {\n\treqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)\n\tdefer cancel()\n\treq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, bytes.NewReader(payload))\n\tif err != nil { return err }\n\tresp, err := s.client.Do(req)\n\tif err != nil { return err }\n\tif resp.StatusCode >= 300 {\n\t\treturn fmt.Errorf(\"delivery rejected with status %d\", resp.StatusCode)\n\t}\n\treturn nil\n}\n"
+  }
+}

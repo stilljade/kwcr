@@ -1,0 +1,52 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "io_timeout_resource_leak",
+      "severity": "P1",
+      "trigger": {
+        "path": "src/main/java/com/acme/archive/ManifestReader.java",
+        "side": "head",
+        "startLine": 9,
+        "endLine": 11
+      },
+      "impact": {
+        "path": "src/main/java/com/acme/archive/ManifestReader.java",
+        "side": "head",
+        "startLine": 9,
+        "endLine": 11
+      },
+      "altImpacts": [
+        {
+          "path": "src/main/java/com/acme/archive/BatchImportJob.java",
+          "side": "head",
+          "startLine": 9,
+          "endLine": 9
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "close",
+          "try-with-resources",
+          "release",
+          "unclosed",
+          "关闭",
+          "释放"
+        ],
+        [
+          "stream",
+          "reader",
+          "descriptor",
+          "handle",
+          "file",
+          "resource",
+          "流",
+          "句柄",
+          "文件",
+          "资源"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "io_timeout_resource_leak",
+      "severity": "P1",
+      "trigger": {
+        "path": "internal/webhook/sender.go",
+        "side": "head",
+        "startLine": 16,
+        "endLine": 21
+      },
+      "altTriggers": [
+        {
+          "path": "internal/webhook/sender.go",
+          "side": "base",
+          "startLine": 18,
+          "endLine": 18
+        }
+      ],
+      "impact": {
+        "path": "internal/webhook/sender.go",
+        "side": "head",
+        "startLine": 16,
+        "endLine": 21
+      },
+      "altImpacts": [
+        {
+          "path": "internal/webhook/dispatcher.go",
+          "side": "head",
+          "startLine": 5,
+          "endLine": 5
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "body.close",
+          "close",
+          "release",
+          "unclosed",
+          "关闭",
+          "释放"
+        ],
+        [
+          "body",
+          "response",
+          "connection",
+          "socket",
+          "fd",
+          "resource",
+          "响应",
+          "连接",
+          "句柄",
+          "资源"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

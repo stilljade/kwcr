@@ -1,0 +1,8 @@
+{
+  "base": {
+    "docs/setup.md": "Run the service.\n"
+  },
+  "head": {
+    "docs/setup.md": "Run the service. To stop it, send an interrupt.\n"
+  }
+}

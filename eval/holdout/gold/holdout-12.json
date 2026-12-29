@@ -1,0 +1,42 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "config_infra_risk",
+      "severity": "P1",
+      "trigger": {
+        "path": "k8s/metrics-collector.yaml",
+        "side": "head",
+        "startLine": 12,
+        "endLine": 13
+      },
+      "impact": {
+        "path": "k8s/metrics-collector.yaml",
+        "side": "head",
+        "startLine": 12,
+        "endLine": 13
+      },
+      "requiredRootCauseTerms": [
+        [
+          "privileged",
+          "securitycontext",
+          "privilege",
+          "特权",
+          "权限"
+        ],
+        [
+          "isolation",
+          "container",
+          "escape",
+          "host",
+          "node",
+          "隔离",
+          "容器",
+          "逃逸",
+          "宿主机"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

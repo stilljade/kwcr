@@ -1,0 +1,16 @@
+{
+  "base": {
+    "producers/signup_publisher.py": "def publish_welcome(queue, user_email: str) -> None:\n    queue.enqueue(\"notifications\", {\"recipient_address\": user_email, \"template\": \"welcome\"})\n",
+    "producers/recovery_publisher.py": "def publish_recovery_code(queue, account_email: str) -> None:\n    queue.enqueue(\"notifications\", {\"recipient_address\": account_email, \"template\": \"recovery_code\"})\n",
+    "routes/account_recovery.py": "from producers.recovery_publisher import publish_recovery_code\ndef post_recovery(queue, form_data: dict) -> dict:\n    publish_recovery_code(queue, form_data[\"email\"])\n    return {\"sent\": True}\n",
+    "migrations/019_notification_queue.sql": "UPDATE notification_queue SET payload = jsonb_set(payload, '{recipient_address}', payload->'email') WHERE NOT (payload ? 'recipient_address');\nALTER TABLE notification_queue ADD CONSTRAINT chk_recipient_address CHECK (payload ? 'recipient_address');\n",
+    "consumers/notification_worker.py": "def consume_notification(mailer, payload: dict) -> None:\n    recipient = payload.get(\"recipient_address\") or payload[\"email\"]\n    template = payload[\"template\"]\n    mailer.deliver(to=recipient, template=template)\n"
+  },
+  "head": {
+    "producers/signup_publisher.py": "def publish_welcome(queue, user_email: str) -> None:\n    queue.enqueue(\"notifications\", {\"recipient_address\": user_email, \"template\": \"welcome\"})\n",
+    "producers/recovery_publisher.py": "def publish_recovery_code(queue, account_email: str) -> None:\n    queue.enqueue(\"notifications\", {\"recipient_address\": account_email, \"template\": \"recovery_code\"})\n",
+    "routes/account_recovery.py": "from producers.recovery_publisher import publish_recovery_code\ndef post_recovery(queue, form_data: dict) -> dict:\n    publish_recovery_code(queue, form_data[\"email\"])\n    return {\"sent\": True}\n",
+    "migrations/019_notification_queue.sql": "UPDATE notification_queue SET payload = jsonb_set(payload, '{recipient_address}', payload->'email') WHERE NOT (payload ? 'recipient_address');\nALTER TABLE notification_queue ADD CONSTRAINT chk_recipient_address CHECK (payload ? 'recipient_address');\n",
+    "consumers/notification_worker.py": "def consume_notification(mailer, payload: dict) -> None:\n    recipient = payload[\"recipient_address\"]\n    template = payload[\"template\"]\n    mailer.deliver(to=recipient, template=template)\n"
+  }
+}

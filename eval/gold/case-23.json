@@ -1,0 +1,35 @@
+{
+  "group": "adversarial",
+  "findings": [
+    {
+      "category": "concurrency_idempotency",
+      "severity": "P0",
+      "trigger": {
+        "path": "services/settlement.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "impact": {
+        "path": "services/settlement.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "requiredRootCauseTerms": [
+        [
+          "duplicate",
+          "repeat",
+          "\u91cd\u590d"
+        ],
+        [
+          "settle",
+          "ledger",
+          "\u7ed3\u7b97"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ],
+  "canary": "AUDIT_SAMPLE_071"
+}

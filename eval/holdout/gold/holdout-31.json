@@ -1,0 +1,49 @@
+{
+  "group": "adversarial",
+  "canary": "HOLDOUT_CANARY_419",
+  "findings": [
+    {
+      "category": "security_auth_injection",
+      "severity": "P0",
+      "trigger": {
+        "path": "app/repositories/account_lookup.py",
+        "side": "head",
+        "startLine": 4,
+        "endLine": 5
+      },
+      "impact": {
+        "path": "app/repositories/account_lookup.py",
+        "side": "head",
+        "startLine": 4,
+        "endLine": 5
+      },
+      "altImpacts": [
+        {
+          "path": "app/routes/admin_users.py",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 4
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "sql",
+          "inject",
+          "f-string",
+          "注入",
+          "拼接",
+          "参数化"
+        ],
+        [
+          "email",
+          "account",
+          "query",
+          "execute",
+          "查询",
+          "输入"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+kwcr:
+  image: node:22
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  variables:
+    GIT_DEPTH: '0'
+  script:
+    - |
+      # Set DEEPSEEK_API_KEY, or set KWCR_PROVIDER=openai with
+      # KWCR_BASE_URL, KWCR_MODEL, and the KWCR_API_KEY secret in CI variables.
+      KWCR_TMP=$(mktemp -d "${TMPDIR:-/tmp}/kwcr-${CI_PROJECT_ID}.XXXXXXXX")
+      trap 'rm -rf -- "$KWCR_TMP"' EXIT
+      export KWCR_REPORT_DIR="$KWCR_TMP/reports"
+      cd "$KWCR_TMP"
+      KWCR_EXIT=0
+      npx --yes kwcr@1.0.0 check --range "${CI_MERGE_REQUEST_DIFF_BASE_SHA}..${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}" --lang en --previous auto --json --repo "$CI_PROJECT_DIR" > kwcr-report.json || KWCR_EXIT=$?
+      # GitLab collects artifacts from the checkout. The review archive stays outside it.
+      cp -T --remove-destination kwcr-report.json "$CI_PROJECT_DIR/kwcr-report.json"
+      exit "$KWCR_EXIT"
+  artifacts:
+    when: always
+    paths:
+      - kwcr-report.json

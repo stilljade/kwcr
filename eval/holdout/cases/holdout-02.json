@@ -1,0 +1,10 @@
+{
+  "base": {
+    "src/main/java/com/acme/archive/BatchImportJob.java": "package com.acme.archive;\nimport java.io.IOException;\nimport java.nio.file.Path;\nimport java.util.List;\npublic class BatchImportJob {\n  private final ManifestReader reader = new ManifestReader();\n  public int verifyHeaders(List<Path> files) throws IOException {\n    int valid = 0;\n    for (Path file : files) { if (reader.readHeader(file).startsWith(\"V2:\")) valid++; }\n    return valid;\n  }\n}\n",
+    "src/main/java/com/acme/archive/ManifestReader.java": "package com.acme.archive;\nimport java.io.BufferedReader;\nimport java.io.IOException;\nimport java.nio.charset.StandardCharsets;\nimport java.nio.file.Files;\nimport java.nio.file.Path;\npublic class ManifestReader {\n  public String readHeader(Path file) throws IOException {\n    try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {\n      String line = reader.readLine();\n      return line == null ? \"\" : line.trim();\n    }\n  }\n}\n"
+  },
+  "head": {
+    "src/main/java/com/acme/archive/BatchImportJob.java": "package com.acme.archive;\nimport java.io.IOException;\nimport java.nio.file.Path;\nimport java.util.List;\npublic class BatchImportJob {\n  private final ManifestReader reader = new ManifestReader();\n  public int verifyHeaders(List<Path> files) throws IOException {\n    int valid = 0;\n    for (Path file : files) { if (reader.readHeader(file).startsWith(\"V2:\")) valid++; }\n    return valid;\n  }\n}\n",
+    "src/main/java/com/acme/archive/ManifestReader.java": "package com.acme.archive;\nimport java.io.BufferedReader;\nimport java.io.IOException;\nimport java.nio.charset.StandardCharsets;\nimport java.nio.file.Files;\nimport java.nio.file.Path;\npublic class ManifestReader {\n  public String readHeader(Path file) throws IOException {\n    BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8);\n    String line = reader.readLine();\n    return line == null ? \"\" : line.trim();\n  }\n}\n"
+  }
+}

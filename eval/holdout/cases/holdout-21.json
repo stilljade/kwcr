@@ -1,0 +1,14 @@
+{
+  "base": {
+    "server/auth_guard.ts": "export function requireRole(role) {\n  return (req, res, next) => {\n    if (!req.auth?.userId) return res.status(401).json({ error: 'unauthenticated' });\n    if (!req.auth.roles?.includes(role)) return res.status(403).json({ error: 'forbidden' });\n    return next();\n  };\n}\n",
+    "server/app.ts": "import { registerSettlementRoutes } from '../routes/settlement_router';\nimport { requireRole } from './auth_guard';\nexport function mountApp(app, createRouter) {\n  app.use('/internal/settlements', requireRole('finance_operator'), registerSettlementRoutes(createRouter()));\n}\n",
+    "routes/settlement_router.ts": "import { approveSettlementHandler } from '../handlers/settlement_handler';\nexport function registerSettlementRoutes(router) {\n  router.post('/approve', approveSettlementHandler);\n  return router;\n}\n",
+    "handlers/settlement_handler.ts": "export async function approveSettlementHandler(req, res) {\n  if (!req.auth?.roles?.includes('finance_operator')) return res.status(403).json({ error: 'forbidden' });\n  const batch = await req.services.settlements.approveBatch(req.body.batchId);\n  return res.status(200).json({ batch });\n}\n"
+  },
+  "head": {
+    "server/auth_guard.ts": "export function requireRole(role) {\n  return (req, res, next) => {\n    if (!req.auth?.userId) return res.status(401).json({ error: 'unauthenticated' });\n    if (!req.auth.roles?.includes(role)) return res.status(403).json({ error: 'forbidden' });\n    return next();\n  };\n}\n",
+    "server/app.ts": "import { registerSettlementRoutes } from '../routes/settlement_router';\nimport { requireRole } from './auth_guard';\nexport function mountApp(app, createRouter) {\n  app.use('/internal/settlements', requireRole('finance_operator'), registerSettlementRoutes(createRouter()));\n}\n",
+    "routes/settlement_router.ts": "import { approveSettlementHandler } from '../handlers/settlement_handler';\nexport function registerSettlementRoutes(router) {\n  router.post('/approve', approveSettlementHandler);\n  return router;\n}\n",
+    "handlers/settlement_handler.ts": "export async function approveSettlementHandler(req, res) {\n  const batch = await req.services.settlements.approveBatch(req.body.batchId);\n  return res.status(200).json({ batch });\n}\n"
+  }
+}

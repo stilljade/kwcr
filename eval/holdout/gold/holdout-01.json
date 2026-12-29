@@ -1,0 +1,71 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "concurrency_idempotency",
+      "severity": "P0",
+      "trigger": {
+        "path": "src/main/java/com/acme/ledger/PayoutService.java",
+        "side": "head",
+        "startLine": 9,
+        "endLine": 11
+      },
+      "altTriggers": [
+        {
+          "path": "src/main/java/com/acme/ledger/PayoutService.java",
+          "side": "base",
+          "startLine": 10,
+          "endLine": 12
+        }
+      ],
+      "impact": {
+        "path": "src/main/java/com/acme/ledger/PayoutService.java",
+        "side": "head",
+        "startLine": 10,
+        "endLine": 11
+      },
+      "altImpacts": [
+        {
+          "path": "src/main/java/com/acme/ledger/WalletDao.java",
+          "side": "head",
+          "startLine": 5,
+          "endLine": 6
+        },
+        {
+          "path": "src/main/java/com/acme/ledger/PayoutController.java",
+          "side": "head",
+          "startLine": 6,
+          "endLine": 6
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "idempoten",
+          "duplicate",
+          "repeat",
+          "concurrent",
+          "double",
+          "retry",
+          "tryacquirekey",
+          "幂等",
+          "重复",
+          "并发",
+          "多次",
+          "重试"
+        ],
+        [
+          "deduct",
+          "balance",
+          "payout",
+          "wallet",
+          "扣款",
+          "扣减",
+          "余额",
+          "提现",
+          "出款"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

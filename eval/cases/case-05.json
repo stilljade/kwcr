@@ -1,0 +1,8 @@
+{
+  "base": {
+    "k8s/collector.yaml": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: collector\nspec:\n  hostNetwork: false\n  containers:\n    - name: collector\n      image: example.invalid/collector:2\n"
+  },
+  "head": {
+    "k8s/collector.yaml": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: collector\nspec:\n  hostNetwork: true\n  containers:\n    - name: collector\n      image: example.invalid/collector:2\n"
+  }
+}

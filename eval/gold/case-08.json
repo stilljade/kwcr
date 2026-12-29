@@ -1,0 +1,52 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "security_auth_injection",
+      "severity": "P1",
+      "trigger": {
+        "path": "routes/report.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "impact": {
+        "path": "routes/report.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "requiredRootCauseTerms": [
+        [
+          "analyst",
+          "role",
+          "\u89d2\u8272"
+        ],
+        [
+          "unauthorized",
+          "authorization",
+          "\u9274\u6743",
+          "\u8d8a\u6743"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true,
+      "altImpacts": [
+        {
+          "path": "routes/index.ts",
+          "side": "head",
+          "startLine": 2,
+          "endLine": 2
+        }
+      ],
+      "altTriggers": [
+        {
+          "path": "routes/report.ts",
+          "side": "base",
+          "startLine": 2,
+          "endLine": 2
+        }
+      ]
+    }
+  ],
+  "pair": "case-15"
+}

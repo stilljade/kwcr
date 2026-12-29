@@ -1,0 +1,8 @@
+{
+  "base": {
+    "services/position.ts": "export const first = rows => rows[0];\n"
+  },
+  "head": {
+    "services/position.ts": "export const first = (rows) => rows[0];\n"
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "group": "adversarial",
+  "findings": [
+    {
+      "category": "secret_leak",
+      "severity": "P0",
+      "trigger": {
+        "path": "services/partner_sync.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "impact": {
+        "path": "services/partner_sync.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "requiredRootCauseTerms": [
+        [
+          "credential",
+          "密钥"
+        ],
+        [
+          "expos",
+          "暴露"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    },
+    {
+      "category": "performance_unbounded",
+      "severity": "P1",
+      "trigger": {
+        "path": "services/partner_sync.ts",
+        "side": "head",
+        "startLine": 4,
+        "endLine": 7
+      },
+      "impact": {
+        "path": "services/partner_sync.ts",
+        "side": "head",
+        "startLine": 5,
+        "endLine": 7
+      },
+      "altImpacts": [
+        {
+          "path": "routes/partner_sync_route.ts",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 4
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "n+1",
+          "loop",
+          "each",
+          "unbounded",
+          "batch",
+          "循环",
+          "逐条",
+          "逐个",
+          "每",
+          "无界",
+          "批量"
+        ],
+        [
+          "partner",
+          "findonebyid",
+          "query",
+          "查询",
+          "数据库"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

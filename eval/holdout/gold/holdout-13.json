@@ -1,0 +1,68 @@
+{
+  "group": "mechanism",
+  "pair": "holdout-19",
+  "findings": [
+    {
+      "category": "concurrency_idempotency",
+      "severity": "P0",
+      "trigger": {
+        "path": "repositories/rebate_repo.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "impact": {
+        "path": "repositories/rebate_repo.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "altImpacts": [
+        {
+          "path": "services/rebate_service.ts",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 5
+        },
+        {
+          "path": "handlers/rebate_handler.ts",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 3
+        },
+        {
+          "path": "routes/rebates.ts",
+          "side": "head",
+          "startLine": 2,
+          "endLine": 2
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "idempoten",
+          "duplicate",
+          "conflict",
+          "unique",
+          "repeat",
+          "double",
+          "幂等",
+          "重复",
+          "唯一",
+          "并发",
+          "多次"
+        ],
+        [
+          "rebate",
+          "claim",
+          "credit",
+          "balance",
+          "返利",
+          "入账",
+          "余额",
+          "领取"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "group": "mechanism",
+  "pair": "holdout-22",
+  "findings": [
+    {
+      "category": "io_timeout_resource_leak",
+      "severity": "P1",
+      "trigger": {
+        "path": "internal/checkout/tax_client.go",
+        "side": "head",
+        "startLine": 15,
+        "endLine": 18
+      },
+      "altTriggers": [
+        {
+          "path": "internal/checkout/tax_client.go",
+          "side": "base",
+          "startLine": 17,
+          "endLine": 19
+        }
+      ],
+      "impact": {
+        "path": "internal/checkout/tax_client.go",
+        "side": "head",
+        "startLine": 16,
+        "endLine": 18
+      },
+      "altImpacts": [
+        {
+          "path": "internal/checkout/tax_service.go",
+          "side": "head",
+          "startLine": 8,
+          "endLine": 11
+        },
+        {
+          "path": "internal/transport/client_factory.go",
+          "side": "head",
+          "startLine": 4,
+          "endLine": 6
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "timeout",
+          "withtimeout",
+          "deadline",
+          "超时",
+          "时限"
+        ],
+        [
+          "hang",
+          "block",
+          "wait",
+          "tax",
+          "goroutine",
+          "阻塞",
+          "挂起",
+          "等待",
+          "卡住",
+          "耗尽",
+          "占用"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

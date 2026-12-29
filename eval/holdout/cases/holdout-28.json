@@ -1,0 +1,10 @@
+{
+  "base": {
+    "migrations/028_orders_archived_idx.sql": "-- order archive index migration\n",
+    "internal/orders/archive_store.go": "package orders\nimport (\n\t\"context\"\n\t\"database/sql\"\n)\ntype ArchiveStore struct { db *sql.DB }\nfunc (s *ArchiveStore) CountArchivedSince(ctx context.Context, cutoffUnix int64) (int64, error) {\n\tvar count int64\n\terr := s.db.QueryRowContext(ctx, \"SELECT COUNT(*) FROM orders WHERE archived_at >= $1\", cutoffUnix).Scan(&count)\n\treturn count, err\n}\n"
+  },
+  "head": {
+    "migrations/028_orders_archived_idx.sql": "-- migrate: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_archived_at ON orders (archived_at);\n",
+    "internal/orders/archive_store.go": "package orders\nimport (\n\t\"context\"\n\t\"database/sql\"\n)\nconst countArchivedSinceSQL = \"SELECT COUNT(*) FROM orders WHERE archived_at >= $1\"\ntype ArchiveStore struct { db *sql.DB }\nfunc (s *ArchiveStore) CountArchivedSince(ctx context.Context, cutoffUnix int64) (int64, error) {\n\tvar count int64\n\terr := s.db.QueryRowContext(ctx, countArchivedSinceSQL, cutoffUnix).Scan(&count)\n\treturn count, err\n}\n"
+  }
+}

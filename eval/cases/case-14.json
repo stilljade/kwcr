@@ -1,0 +1,10 @@
+{
+  "base": {
+    "services/allocation.ts": "export async function reserve(db, order) {\n  return db.atomicReserve(order.id, order.lines);\n}\n",
+    "routes/orders.ts": "import { reserve } from '../services/allocation';\nexport const route = (db, order) => db.transaction(tx => reserve(tx, order));\n"
+  },
+  "head": {
+    "services/allocation.ts": "export async function reserve(db, order) {\n  await db.allocations.create(order.id);\n  await db.inventory.decrement(order.lines);\n}\n",
+    "routes/orders.ts": "import { reserve } from '../services/allocation';\nexport const route = (db, order) => db.transaction(tx => reserve(tx, order));\n"
+  }
+}

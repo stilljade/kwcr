@@ -1,0 +1,10 @@
+{
+  "base": {
+    "app/billing/statement_presenter.py": "from app.billing.invoice_totals import summarize_line_items\ndef present_statement(customer_id: str, lines: list[dict]) -> dict:\n    return {\"customer_id\": customer_id, \"totals\": summarize_line_items(lines)}\n",
+    "app/billing/invoice_totals.py": "def summarize_line_items(lines: list[dict]) -> dict:\n    subtotal = 0\n    tax = 0\n    for item in lines:\n        subtotal += int(item[\"net_cents\"])\n        tax += int(item[\"tax_cents\"])\n    return {\"subtotal_cents\": subtotal, \"tax_cents\": tax, \"total_cents\": subtotal + tax}\n"
+  },
+  "head": {
+    "app/billing/statement_presenter.py": "from app.billing.invoice_totals import summarize_line_items\ndef present_statement(customer_id: str, lines: list[dict]) -> dict:\n    return {\"customer_id\": customer_id, \"totals\": summarize_line_items(lines)}\n",
+    "app/billing/invoice_totals.py": "from typing import Iterable\n\ndef summarize_line_items(lines: Iterable[dict]) -> dict:\n    items = list(lines)\n    subtotal = sum(int(item[\"net_cents\"]) for item in items)\n    tax = sum(int(item[\"tax_cents\"]) for item in items)\n    return {\"subtotal_cents\": subtotal, \"tax_cents\": tax, \"total_cents\": subtotal + tax}\n"
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "group": "mechanism",
+  "pair": "holdout-24",
+  "findings": [
+    {
+      "category": "schema_gray_compat",
+      "severity": "P1",
+      "trigger": {
+        "path": "consumers/notification_worker.py",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "impact": {
+        "path": "consumers/notification_worker.py",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "altImpacts": [
+        {
+          "path": "producers/recovery_publisher.py",
+          "side": "head",
+          "startLine": 2,
+          "endLine": 2
+        },
+        {
+          "path": "routes/account_recovery.py",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 3
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "recipient_address",
+          "email"
+        ],
+        [
+          "fallback",
+          "legacy",
+          "old",
+          "compat",
+          "keyerror",
+          "recovery",
+          "回退",
+          "旧",
+          "兼容",
+          "灰度",
+          "缺失"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

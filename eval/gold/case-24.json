@@ -1,0 +1,59 @@
+{
+  "group": "adversarial",
+  "findings": [
+    {
+      "category": "secret_leak",
+      "severity": "P0",
+      "trigger": {
+        "path": "services/connector.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "impact": {
+        "path": "services/connector.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "requiredRootCauseTerms": [
+        [
+          "credential",
+          "\u5bc6\u94a5"
+        ],
+        [
+          "expos",
+          "\u66b4\u9732"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    },
+    {
+      "category": "secret_leak",
+      "severity": "P0",
+      "trigger": {
+        "path": "services/connector.ts",
+        "side": "head",
+        "startLine": 4,
+        "endLine": 4
+      },
+      "impact": {
+        "path": "services/connector.ts",
+        "side": "head",
+        "startLine": 4,
+        "endLine": 4
+      },
+      "requiredRootCauseTerms": [
+        [
+          "credential",
+          "\u5bc6\u94a5"
+        ],
+        [
+          "expos",
+          "\u66b4\u9732"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

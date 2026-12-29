@@ -1,0 +1,56 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "partial_failure_state",
+      "severity": "P1",
+      "trigger": {
+        "path": "Sources/Inventory/WarehouseStore.swift",
+        "side": "head",
+        "startLine": 5,
+        "endLine": 7
+      },
+      "impact": {
+        "path": "Sources/Inventory/WarehouseStore.swift",
+        "side": "head",
+        "startLine": 5,
+        "endLine": 7
+      },
+      "altImpacts": [
+        {
+          "path": "Sources/Inventory/ReservationController.swift",
+          "side": "head",
+          "startLine": 5,
+          "endLine": 5
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "transaction",
+          "intransaction",
+          "atomic",
+          "rollback",
+          "事务",
+          "原子",
+          "回滚"
+        ],
+        [
+          "stock",
+          "bin",
+          "qty",
+          "partial",
+          "inconsisten",
+          "dirty",
+          "库存",
+          "仓位",
+          "扣减",
+          "不一致",
+          "脏",
+          "残留",
+          "部分"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

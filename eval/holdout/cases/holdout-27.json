@@ -1,0 +1,10 @@
+{
+  "base": {
+    "Sources/Telemetry/AuditRecorder.swift": "public struct AuditRecorder {\n  public init() {}\n  public func buildLine(action: String, metadata: [String: String]) -> String {\n    return EventFormatter.serialize(name: action, attributes: metadata)\n  }\n}\n",
+    "Sources/Telemetry/EventFormatter.swift": "public enum EventFormatter {\n  public static func serialize(name: String, attributes: [String: String]) -> String {\n    if attributes.isEmpty { return name }\n    let joined = attributes.keys.sorted().map { key in \"\\(key)=\\(attributes[key] ?? \"\")\" }.joined(separator: \",\")\n    return \"\\(name)|\\(joined)\"\n  }\n}\n"
+  },
+  "head": {
+    "Sources/Telemetry/AuditRecorder.swift": "public struct AuditRecorder {\n  public init() {}\n  public func buildLine(action: String, metadata: [String: String]) -> String {\n    return EventFormatter.serialize(name: action, attributes: metadata)\n  }\n}\n",
+    "Sources/Telemetry/EventFormatter.swift": "public enum EventFormatter {\n  private static let pairSeparator = \",\"\n  private static let sectionSeparator = \"|\"\n  public static func serialize(name: String, attributes: [String: String]) -> String {\n    guard !attributes.isEmpty else { return name }\n    return \"\\(name)\\(sectionSeparator)\\(formatAttributes(attributes))\"\n  }\n  private static func formatAttributes(_ attributes: [String: String]) -> String {\n    return attributes.keys.sorted().map { key in \"\\(key)=\\(attributes[key] ?? \"\")\" }.joined(separator: pairSeparator)\n  }\n}\n"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "base": {
+    "services/format.ts": "export const caption = (label) => label.trim();\n"
+  },
+  "head": {
+    "services/format.ts": "export const caption = (label) => {\n  const trimmed = label.trim();\n  return trimmed;\n};\n"
+  }
+}

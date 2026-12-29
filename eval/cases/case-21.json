@@ -1,0 +1,8 @@
+{
+  "base": {
+    "services/currency.ts": "export const currency = \"USD\";\n"
+  },
+  "head": {
+    "services/currency.ts": "export const currency = 'USD';\n"
+  }
+}

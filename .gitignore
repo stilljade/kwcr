@@ -1,0 +1,10 @@
+node_modules/
+.eval-*/
+*.jsonl
+.pnpm-store/
+!/scripts/
+!/scripts/check-budget.mjs
+!/tests/
+!/tests/*.test.ts
+/dist/
+*.tgz

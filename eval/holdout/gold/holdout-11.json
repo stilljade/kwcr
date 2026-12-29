@@ -1,0 +1,70 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "partial_failure_state",
+      "severity": "P1",
+      "trigger": {
+        "path": "app/services/voucher_service.py",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 4
+      },
+      "altTriggers": [
+        {
+          "path": "app/services/voucher_service.py",
+          "side": "base",
+          "startLine": 3,
+          "endLine": 3
+        }
+      ],
+      "impact": {
+        "path": "app/services/voucher_service.py",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 4
+      },
+      "altImpacts": [
+        {
+          "path": "app/routes/voucher_routes.py",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 5
+        },
+        {
+          "path": "app/repositories/voucher_repo.py",
+          "side": "head",
+          "startLine": 1,
+          "endLine": 8
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "transaction",
+          "atomic",
+          "rollback",
+          "autocommit",
+          "事务",
+          "原子",
+          "回滚"
+        ],
+        [
+          "points",
+          "voucher",
+          "deduct",
+          "partial",
+          "inconsisten",
+          "dirty",
+          "积分",
+          "券",
+          "扣减",
+          "不一致",
+          "脏",
+          "残留",
+          "部分"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

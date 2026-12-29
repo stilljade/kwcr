@@ -1,0 +1,66 @@
+{
+  "group": "mechanism",
+  "pair": "holdout-23",
+  "findings": [
+    {
+      "category": "performance_unbounded",
+      "severity": "P1",
+      "trigger": {
+        "path": "services/comparison_service.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "impact": {
+        "path": "services/comparison_service.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "altImpacts": [
+        {
+          "path": "routes/comparison.ts",
+          "side": "head",
+          "startLine": 4,
+          "endLine": 5
+        },
+        {
+          "path": "repositories/item_repo.ts",
+          "side": "head",
+          "startLine": 4,
+          "endLine": 4
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "n+1",
+          "unbounded",
+          "fan-out",
+          "promise.all",
+          "limit",
+          "cap",
+          "each",
+          "loop",
+          "无界",
+          "扇出",
+          "逐条",
+          "每",
+          "上限",
+          "循环"
+        ],
+        [
+          "itemids",
+          "loaditemdetail",
+          "query",
+          "pool",
+          "connection",
+          "查询",
+          "连接",
+          "数据库",
+          "并发"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

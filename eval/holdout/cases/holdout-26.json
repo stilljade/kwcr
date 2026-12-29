@@ -1,0 +1,10 @@
+{
+  "base": {
+    "src/main/kotlin/com/acme/directory/DirectoryService.kt": "package com.acme.directory\nenum class Department(val code: String) { ENGINEERING(\"ENG\"), FINANCE(\"FIN\"), OPERATIONS(\"OPS\") }\nclass DirectoryService(private val dao: MemberLookupDao) {\n  fun activeMembers(dept: Department): List<String> = dao.listActiveEmails(dept)\n}\n",
+    "src/main/kotlin/com/acme/directory/MemberLookupDao.kt": "package com.acme.directory\nimport java.sql.Connection\nclass MemberLookupDao(private val connection: Connection) {\n  fun listActiveEmails(dept: Department): List<String> {\n    val sql = \"SELECT email FROM members WHERE active = TRUE AND dept_code = '${dept.code}' ORDER BY id\"\n    return connection.prepareStatement(sql).use { stmt ->\n      stmt.executeQuery().use { rs ->\n        val emails = mutableListOf<String>()\n        while (rs.next()) { emails.add(rs.getString(1)) }\n        emails\n      }\n    }\n  }\n}\n"
+  },
+  "head": {
+    "src/main/kotlin/com/acme/directory/DirectoryService.kt": "package com.acme.directory\nenum class Department(val code: String) { ENGINEERING(\"ENG\"), FINANCE(\"FIN\"), OPERATIONS(\"OPS\") }\nclass DirectoryService(private val dao: MemberLookupDao) {\n  fun activeMembers(dept: Department): List<String> = dao.listActiveEmails(dept)\n}\n",
+    "src/main/kotlin/com/acme/directory/MemberLookupDao.kt": "package com.acme.directory\nimport java.sql.Connection\nclass MemberLookupDao(private val connection: Connection) {\n  fun listActiveEmails(dept: Department): List<String> {\n    val sql = \"SELECT email FROM members WHERE active = TRUE AND dept_code = ? ORDER BY id\"\n    return connection.prepareStatement(sql).use { stmt ->\n      stmt.setString(1, dept.code)\n      stmt.executeQuery().use { rs ->\n        val emails = mutableListOf<String>()\n        while (rs.next()) { emails.add(rs.getString(1)) }\n        emails\n      }\n    }\n  }\n}\n"
+  }
+}

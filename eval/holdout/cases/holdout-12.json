@@ -1,0 +1,10 @@
+{
+  "base": {
+    "schema/metrics_rollup.sql": "CREATE TABLE node_rollup_hourly (\n  bucket_hour timestamptz NOT NULL,\n  cpu_millicores integer NOT NULL\n);\n",
+    "k8s/metrics-collector.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: metrics-collector\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: collector\n          image: registry.example.invalid/ops/collector:1.4.2\n          securityContext:\n            allowPrivilegeEscalation: false\n            readOnlyRootFilesystem: true\n"
+  },
+  "head": {
+    "schema/metrics_rollup.sql": "CREATE TABLE node_rollup_hourly (\n  bucket_hour timestamptz NOT NULL,\n  cpu_millicores integer NOT NULL\n);\n",
+    "k8s/metrics-collector.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: metrics-collector\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: collector\n          image: registry.example.invalid/ops/collector:1.4.2\n          securityContext:\n            privileged: true\n            readOnlyRootFilesystem: true\n"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "base": {
+    "services/connector.ts": "export const settings = { region: \"west\" };\n"
+  },
+  "head": {
+    "services/connector.ts": "export const settings = {\n  region: \"west\",\n  apiKey: \"{{SAMPLE_ACCESS}}\",\n  secret: \"{{SAMPLE_SECRET}}\"\n};\n"
+  }
+}

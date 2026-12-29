@@ -1,0 +1,51 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "security_auth_injection",
+      "severity": "P0",
+      "trigger": {
+        "path": "app/repositories/invoice_repo.py",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 7
+      },
+      "impact": {
+        "path": "app/repositories/invoice_repo.py",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 7
+      },
+      "altImpacts": [
+        {
+          "path": "app/api/invoices.py",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 5
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "sql",
+          "inject",
+          "f-string",
+          "parameter",
+          "注入",
+          "拼接",
+          "参数化"
+        ],
+        [
+          "tenant",
+          "status",
+          "invoice",
+          "execute",
+          "query",
+          "查询",
+          "参数",
+          "输入"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

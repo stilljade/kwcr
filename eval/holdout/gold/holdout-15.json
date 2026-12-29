@@ -1,0 +1,68 @@
+{
+  "group": "mechanism",
+  "pair": "holdout-21",
+  "findings": [
+    {
+      "category": "security_auth_injection",
+      "severity": "P0",
+      "trigger": {
+        "path": "handlers/settlement_handler.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 3
+      },
+      "altTriggers": [
+        {
+          "path": "handlers/settlement_handler.ts",
+          "side": "base",
+          "startLine": 2,
+          "endLine": 2
+        }
+      ],
+      "impact": {
+        "path": "handlers/settlement_handler.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "altImpacts": [
+        {
+          "path": "routes/settlement_router.ts",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 3
+        },
+        {
+          "path": "server/app.ts",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 3
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "finance_operator",
+          "role",
+          "auth",
+          "permission",
+          "角色",
+          "权限",
+          "鉴权",
+          "未授权",
+          "越权"
+        ],
+        [
+          "approve",
+          "settlement",
+          "403",
+          "bypass",
+          "结算",
+          "审批",
+          "绕过",
+          "任意"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

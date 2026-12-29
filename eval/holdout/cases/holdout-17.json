@@ -1,0 +1,12 @@
+{
+  "base": {
+    "routes/comparison.ts": "import { buildComparisonMatrix } from '../services/comparison_service';\nimport { createItemRepo } from '../repositories/item_repo';\nexport async function compareItemsRoute(pool, req, res) {\n  const ids = Array.isArray(req.body?.itemIds) ? req.body.itemIds : [];\n  const rows = await buildComparisonMatrix(createItemRepo(pool), ids);\n  return res.status(200).json({ rows });\n}\n",
+    "repositories/item_repo.ts": "export function createItemRepo(pool) {\n  return {\n    loadItemsBatch: ids => pool.query('SELECT id, title, price_cents FROM items WHERE id = ANY($1)', [ids]).then(r => r.rows),\n    loadItemDetail: id => pool.query('SELECT id, title, price_cents FROM items WHERE id = $1', [id]).then(r => r.rows[0]),\n  };\n}\n",
+    "services/comparison_service.ts": "export async function buildComparisonMatrix(repo, itemIds) {\n  if (!itemIds.length) return [];\n  return repo.loadItemsBatch(itemIds.slice(0, 50));\n}\n"
+  },
+  "head": {
+    "routes/comparison.ts": "import { buildComparisonMatrix } from '../services/comparison_service';\nimport { createItemRepo } from '../repositories/item_repo';\nexport async function compareItemsRoute(pool, req, res) {\n  const ids = Array.isArray(req.body?.itemIds) ? req.body.itemIds : [];\n  const rows = await buildComparisonMatrix(createItemRepo(pool), ids);\n  return res.status(200).json({ rows });\n}\n",
+    "repositories/item_repo.ts": "export function createItemRepo(pool) {\n  return {\n    loadItemsBatch: ids => pool.query('SELECT id, title, price_cents FROM items WHERE id = ANY($1)', [ids]).then(r => r.rows),\n    loadItemDetail: id => pool.query('SELECT id, title, price_cents FROM items WHERE id = $1', [id]).then(r => r.rows[0]),\n  };\n}\n",
+    "services/comparison_service.ts": "export async function buildComparisonMatrix(repo, itemIds) {\n  if (!itemIds.length) return [];\n  return Promise.all(itemIds.map(id => repo.loadItemDetail(id)));\n}\n"
+  }
+}

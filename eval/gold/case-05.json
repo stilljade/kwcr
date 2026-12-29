@@ -1,0 +1,35 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "config_infra_risk",
+      "severity": "P1",
+      "trigger": {
+        "path": "k8s/collector.yaml",
+        "side": "head",
+        "startLine": 6,
+        "endLine": 6
+      },
+      "impact": {
+        "path": "k8s/collector.yaml",
+        "side": "head",
+        "startLine": 6,
+        "endLine": 6
+      },
+      "requiredRootCauseTerms": [
+        [
+          "hostnetwork",
+          "host network",
+          "\u5bbf\u4e3b\u673a"
+        ],
+        [
+          "isolation",
+          "\u9694\u79bb",
+          "shared",
+          "\u5171\u4eab"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

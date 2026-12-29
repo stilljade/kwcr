@@ -1,0 +1,12 @@
+{
+  "base": {
+    "server/app.ts": "import { registerSettlementRoutes } from '../routes/settlement_router';\nexport function mountApp(app, createRouter) {\n  app.use('/internal/settlements', registerSettlementRoutes(createRouter()));\n}\n",
+    "routes/settlement_router.ts": "import { approveSettlementHandler } from '../handlers/settlement_handler';\nexport function registerSettlementRoutes(router) {\n  router.post('/approve', approveSettlementHandler);\n  return router;\n}\n",
+    "handlers/settlement_handler.ts": "export async function approveSettlementHandler(req, res) {\n  if (!req.auth?.roles?.includes('finance_operator')) return res.status(403).json({ error: 'forbidden' });\n  const batch = await req.services.settlements.approveBatch(req.body.batchId);\n  return res.status(200).json({ batch });\n}\n"
+  },
+  "head": {
+    "server/app.ts": "import { registerSettlementRoutes } from '../routes/settlement_router';\nexport function mountApp(app, createRouter) {\n  app.use('/internal/settlements', registerSettlementRoutes(createRouter()));\n}\n",
+    "routes/settlement_router.ts": "import { approveSettlementHandler } from '../handlers/settlement_handler';\nexport function registerSettlementRoutes(router) {\n  router.post('/approve', approveSettlementHandler);\n  return router;\n}\n",
+    "handlers/settlement_handler.ts": "export async function approveSettlementHandler(req, res) {\n  const batch = await req.services.settlements.approveBatch(req.body.batchId);\n  return res.status(200).json({ batch });\n}\n"
+  }
+}

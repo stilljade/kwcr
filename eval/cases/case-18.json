@@ -1,0 +1,14 @@
+{
+  "base": {
+    "services/profile.ts": "export const label = row => row.display_label ?? row.label;\n",
+    "services/registration.ts": "export const create = (db, label) => db.insert({ label, display_label: label });\n",
+    "migrations/041_profiles.sql": "UPDATE profiles SET display_label = label WHERE display_label IS NULL;\nALTER TABLE profiles ALTER COLUMN display_label SET NOT NULL;\n",
+    "services/import.ts": "export const insert = (db, label) => db.insert({ label, display_label: label });\n"
+  },
+  "head": {
+    "services/profile.ts": "export const label = row => String(row.display_label);\n",
+    "services/registration.ts": "export const create = (db, label) => db.insert({ label, display_label: label });\n",
+    "migrations/041_profiles.sql": "UPDATE profiles SET display_label = label WHERE display_label IS NULL;\nALTER TABLE profiles ALTER COLUMN display_label SET NOT NULL;\n",
+    "services/import.ts": "export const insert = (db, label) => db.insert({ label, display_label: label });\n"
+  }
+}

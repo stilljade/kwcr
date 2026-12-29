@@ -1,0 +1,8 @@
+{
+  "base": {
+    "services/redemption.ts": "export async function redeem(db, order) {\n  await db.redemptions.insertOnce(order.id, order.points);\n}\n"
+  },
+  "head": {
+    "services/redemption.ts": "export async function redeem(db, order) {\n  await db.redemptions.insert(order.id, order.points);\n}\n"
+  }
+}

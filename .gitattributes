@@ -1,0 +1,4 @@
+* text=auto eol=lf
+src/interactive.ts text eol=lf
+src/ui.ts text eol=lf
+src/terminal.ts text eol=lf

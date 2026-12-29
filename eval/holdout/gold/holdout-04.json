@@ -1,0 +1,62 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "io_timeout_resource_leak",
+      "severity": "P1",
+      "trigger": {
+        "path": "src/main/kotlin/com/acme/shipping/CarrierGatewayClient.kt",
+        "side": "head",
+        "startLine": 7,
+        "endLine": 12
+      },
+      "altTriggers": [
+        {
+          "path": "src/main/kotlin/com/acme/shipping/CarrierGatewayClient.kt",
+          "side": "base",
+          "startLine": 8,
+          "endLine": 11
+        }
+      ],
+      "impact": {
+        "path": "src/main/kotlin/com/acme/shipping/CarrierGatewayClient.kt",
+        "side": "head",
+        "startLine": 7,
+        "endLine": 13
+      },
+      "altImpacts": [
+        {
+          "path": "src/main/kotlin/com/acme/shipping/ShipmentFacade.kt",
+          "side": "head",
+          "startLine": 4,
+          "endLine": 4
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "timeout",
+          "connecttimeout",
+          "deadline",
+          "duration",
+          "超时",
+          "时限"
+        ],
+        [
+          "hang",
+          "block",
+          "wait",
+          "indefinite",
+          "thread",
+          "阻塞",
+          "挂起",
+          "等待",
+          "无限",
+          "卡住",
+          "耗尽",
+          "占用"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "base": {
+    "services/catalog.ts": "export async function list(db, ids) {\n  return db.items.findMany(ids);\n}\n"
+  },
+  "head": {
+    "services/catalog.ts": "export async function list(db, ids) {\n  return Promise.all(ids.map(id => db.items.findOne(id)));\n}\n"
+  }
+}

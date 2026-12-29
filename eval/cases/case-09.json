@@ -1,0 +1,10 @@
+{
+  "base": {
+    "services/catalog-client.ts": "export const request = (pool, id) => pool.get('/items/' + id, { timeout: 1500 });\n",
+    "infra/client.ts": "export const create = Pool => new Pool({ connections: 8 });\n"
+  },
+  "head": {
+    "services/catalog-client.ts": "export const request = (pool, id) => pool.get('/items/' + id);\n",
+    "infra/client.ts": "export const create = Pool => new Pool({ connections: 8 });\n"
+  }
+}

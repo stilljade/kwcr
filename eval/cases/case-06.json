@@ -1,0 +1,10 @@
+{
+  "base": {
+    "services/amount.ts": "export const amount = (row) => row.totalCents;\n",
+    "routes/checkout.ts": "import { amount } from '../services/amount';\nexport const checkout = (row, gateway) => gateway.chargeCents(amount(row));\n"
+  },
+  "head": {
+    "services/amount.ts": "export const amount = (row) => row.totalCents / 100;\n",
+    "routes/checkout.ts": "import { amount } from '../services/amount';\nexport const checkout = (row, gateway) => gateway.chargeCents(amount(row));\n"
+  }
+}

@@ -1,0 +1,63 @@
+name: KWCR review
+
+# Never use pull_request_target with pull request code and repository secrets.
+on: [pull_request]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: reviewed
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Cached reports contain source snippets. Check cache visibility for sensitive or public repositories.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.kwcr/reports
+          key: kwcr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          restore-keys: kwcr-${{ github.event.pull_request.number }}-
+      - name: Run review
+        working-directory: ${{ runner.temp }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # Set DEEPSEEK_API_KEY, or set KWCR_PROVIDER=openai with
+          # KWCR_BASE_URL, KWCR_MODEL, and the KWCR_API_KEY secret.
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          KWCR_PROVIDER: ${{ vars.KWCR_PROVIDER }}
+          KWCR_BASE_URL: ${{ vars.KWCR_BASE_URL }}
+          KWCR_MODEL: ${{ vars.KWCR_MODEL }}
+          KWCR_API_KEY: ${{ secrets.KWCR_API_KEY }}
+        run: |
+          cd "$GITHUB_WORKSPACE/reviewed"
+          MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          cd "$RUNNER_TEMP"
+          KWCR_EXIT=0
+          npx --yes kwcr@1.0.0 check --range "${MERGE_BASE}..${HEAD_SHA}" --lang en --previous auto --sarif --repo "$GITHUB_WORKSPACE/reviewed" > kwcr.sarif || KWCR_EXIT=$?
+          echo "KWCR_EXIT=$KWCR_EXIT" >> "$GITHUB_ENV"
+          if [ "$KWCR_EXIT" -ne 3 ] && [ -s kwcr.sarif ]; then
+            mv kwcr.sarif "$GITHUB_WORKSPACE/kwcr.sarif"
+          fi
+      - uses: github/codeql-action/upload-sarif@v4
+        if: always() && hashFiles('kwcr.sarif') != ''
+        with:
+          sarif_file: kwcr.sarif
+      - uses: actions/cache/save@v4
+        if: always() && env.KWCR_EXIT == '1'
+        with:
+          path: ~/.kwcr/reports
+          key: kwcr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      - name: Enforce review verdict
+        if: always()
+        run: |
+          KWCR_EXIT=${KWCR_EXIT:-3}
+          exit "$KWCR_EXIT"

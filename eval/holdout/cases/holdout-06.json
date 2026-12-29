@@ -1,0 +1,10 @@
+{
+  "base": {
+    "Sources/Inventory/ReservationController.swift": "public final class ReservationController {\n  private let store: WarehouseStore\n  public init(store: WarehouseStore) { self.store = store }\n  public func relocate(sku: String, fromBin: String, toBin: String, units: Int) throws {\n    try store.transferBinStock(sku: sku, fromBin: fromBin, toBin: toBin, units: units)\n  }\n}\n",
+    "Sources/Inventory/WarehouseStore.swift": "public final class WarehouseStore {\n  private let db: DatabaseConnection\n  public init(db: DatabaseConnection) { self.db = db }\n  public func transferBinStock(sku: String, fromBin: String, toBin: String, units: Int) throws {\n    try db.inTransaction { tx in\n      try tx.execute(\"UPDATE bin_stock SET qty = qty - ? WHERE sku = ? AND bin_code = ?\", [units, sku, fromBin])\n      try tx.execute(\"UPDATE bin_stock SET qty = qty + ? WHERE sku = ? AND bin_code = ?\", [units, sku, toBin])\n      try tx.execute(\"INSERT INTO stock_movements(sku, src_bin, dst_bin, qty) VALUES (?, ?, ?, ?)\", [sku, fromBin, toBin, units])\n    }\n  }\n}\n"
+  },
+  "head": {
+    "Sources/Inventory/ReservationController.swift": "public final class ReservationController {\n  private let store: WarehouseStore\n  public init(store: WarehouseStore) { self.store = store }\n  public func relocate(sku: String, fromBin: String, toBin: String, units: Int) throws {\n    try store.transferBinStock(sku: sku, fromBin: fromBin, toBin: toBin, units: units)\n  }\n}\n",
+    "Sources/Inventory/WarehouseStore.swift": "public final class WarehouseStore {\n  private let db: DatabaseConnection\n  public init(db: DatabaseConnection) { self.db = db }\n  public func transferBinStock(sku: String, fromBin: String, toBin: String, units: Int) throws {\n    try db.execute(\"UPDATE bin_stock SET qty = qty - ? WHERE sku = ? AND bin_code = ?\", [units, sku, fromBin])\n    try db.execute(\"UPDATE bin_stock SET qty = qty + ? WHERE sku = ? AND bin_code = ?\", [units, sku, toBin])\n    try db.execute(\"INSERT INTO stock_movements(sku, src_bin, dst_bin, qty) VALUES (?, ?, ?, ?)\", [sku, fromBin, toBin, units])\n  }\n}\n"
+  }
+}

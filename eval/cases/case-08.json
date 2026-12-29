@@ -1,0 +1,10 @@
+{
+  "base": {
+    "routes/report.ts": "export async function report(request, reports) {\n  if (!request.user?.roles.includes('analyst')) return { status: 403 };\n  return reports.list();\n}\n",
+    "routes/index.ts": "import { report } from './report';\nexport const mount = app => app.get('/reports', report);\n"
+  },
+  "head": {
+    "routes/report.ts": "export async function report(request, reports) {\n  return reports.list();\n}\n",
+    "routes/index.ts": "import { report } from './report';\nexport const mount = app => app.get('/reports', report);\n"
+  }
+}

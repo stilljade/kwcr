@@ -1,0 +1,10 @@
+{
+  "base": {
+    "routes/partner_sync_route.ts": "import { syncPartnerProfiles } from '../services/partner_sync';\nexport async function handlePartnerSync(db, req, res) {\n  const partnerIds = Array.isArray(req.body?.partnerIds) ? req.body.partnerIds : [];\n  const synced = await syncPartnerProfiles(db, partnerIds);\n  return res.status(200).json({ count: synced.length });\n}\n",
+    "services/partner_sync.ts": "export const PARTNER_HEADER = \"X-Partner-Signature\";\nexport async function syncPartnerProfiles(db, partnerIds) {\n  if (!partnerIds.length) return [];\n  return db.partners.findManyByIds(partnerIds);\n}\n"
+  },
+  "head": {
+    "routes/partner_sync_route.ts": "import { syncPartnerProfiles } from '../services/partner_sync';\nexport async function handlePartnerSync(db, req, res) {\n  const partnerIds = Array.isArray(req.body?.partnerIds) ? req.body.partnerIds : [];\n  const synced = await syncPartnerProfiles(db, partnerIds);\n  return res.status(200).json({ count: synced.length });\n}\n",
+    "services/partner_sync.ts": "export const PARTNER_HEADER = \"X-Partner-Signature\";\nexport const PARTNER_SIGNING_SECRET = \"{{SAMPLE_SECRET}}\";\nexport async function syncPartnerProfiles(db, partnerIds) {\n  const profiles = [];\n  for (const id of partnerIds) {\n    profiles.push(await db.partners.findOneById(id));\n  }\n  return profiles;\n}\n"
+  }
+}

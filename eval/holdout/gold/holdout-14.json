@@ -1,0 +1,71 @@
+{
+  "group": "mechanism",
+  "pair": "holdout-20",
+  "findings": [
+    {
+      "category": "partial_failure_state",
+      "severity": "P1",
+      "trigger": {
+        "path": "services/fulfillment_service.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 4
+      },
+      "altTriggers": [
+        {
+          "path": "services/fulfillment_service.ts",
+          "side": "base",
+          "startLine": 3,
+          "endLine": 3
+        }
+      ],
+      "impact": {
+        "path": "services/fulfillment_service.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 4
+      },
+      "altImpacts": [
+        {
+          "path": "routes/fulfillment.ts",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 3
+        },
+        {
+          "path": "repositories/fulfillment_repo.ts",
+          "side": "head",
+          "startLine": 1,
+          "endLine": 5
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "transaction",
+          "atomic",
+          "rollback",
+          "事务",
+          "原子",
+          "回滚"
+        ],
+        [
+          "inventory",
+          "ledger",
+          "reserve",
+          "debit",
+          "partial",
+          "inconsisten",
+          "dirty",
+          "库存",
+          "账本",
+          "扣减",
+          "不一致",
+          "脏",
+          "残留",
+          "部分"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

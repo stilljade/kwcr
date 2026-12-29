@@ -1,0 +1,109 @@
+{
+  "group": "large_diff",
+  "findings": [
+    {
+      "category": "security_auth_injection",
+      "severity": "P0",
+      "trigger": {
+        "path": "packages/mod_22/ledger_adjustment_handler.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 4
+      },
+      "altTriggers": [
+        {
+          "path": "packages/mod_22/ledger_adjustment_handler.ts",
+          "side": "base",
+          "startLine": 2,
+          "endLine": 4
+        }
+      ],
+      "impact": {
+        "path": "packages/mod_22/ledger_adjustment_handler.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 4
+      },
+      "altImpacts": [
+        {
+          "path": "packages/mod_22/ledger_routes.ts",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 3
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "ledger:write_admin",
+          "scope",
+          "admin",
+          "auth",
+          "permission",
+          "权限",
+          "鉴权",
+          "未授权",
+          "越权",
+          "管理员"
+        ],
+        [
+          "adjust",
+          "balance",
+          "ledger",
+          "403",
+          "bypass",
+          "调账",
+          "余额",
+          "账本",
+          "绕过"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    },
+    {
+      "category": "schema_gray_compat",
+      "severity": "P1",
+      "trigger": {
+        "path": "packages/mod_51/freight_rate.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "impact": {
+        "path": "packages/mod_51/invoice_builder.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 4
+      },
+      "altImpacts": [
+        {
+          "path": "packages/mod_51/freight_rate.ts",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 3
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "100",
+          "cents",
+          "dollar",
+          "unit",
+          "分",
+          "元",
+          "单位"
+        ],
+        [
+          "freight",
+          "calculatefreightfee",
+          "capturecents",
+          "subtotal",
+          "运费",
+          "金额",
+          "扣款",
+          "错算"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

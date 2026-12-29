@@ -1,0 +1,10 @@
+{
+  "base": {
+    "src/main/kotlin/com/acme/shipping/ShipmentFacade.kt": "package com.acme.shipping\nclass ShipmentFacade(private val gateway: CarrierGatewayClient) {\n  fun quoteCheckoutRates(orderJson: String): String {\n    return gateway.fetchRates(orderJson)\n  }\n}\n",
+    "src/main/kotlin/com/acme/shipping/CarrierGatewayClient.kt": "package com.acme.shipping\nimport java.net.URI\nimport java.net.http.HttpClient\nimport java.net.http.HttpRequest\nimport java.net.http.HttpResponse\nimport java.time.Duration\nclass CarrierGatewayClient(private val endpoint: URI) {\n  private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()\n  fun fetchRates(payload: String): String {\n    val req = HttpRequest.newBuilder(endpoint)\n      .timeout(Duration.ofSeconds(5))\n      .header(\"Content-Type\", \"application/json\")\n      .POST(HttpRequest.BodyPublishers.ofString(payload))\n      .build()\n    return client.send(req, HttpResponse.BodyHandlers.ofString()).body()\n  }\n}\n"
+  },
+  "head": {
+    "src/main/kotlin/com/acme/shipping/ShipmentFacade.kt": "package com.acme.shipping\nclass ShipmentFacade(private val gateway: CarrierGatewayClient) {\n  fun quoteCheckoutRates(orderJson: String): String {\n    return gateway.fetchRates(orderJson)\n  }\n}\n",
+    "src/main/kotlin/com/acme/shipping/CarrierGatewayClient.kt": "package com.acme.shipping\nimport java.net.URI\nimport java.net.http.HttpClient\nimport java.net.http.HttpRequest\nimport java.net.http.HttpResponse\nclass CarrierGatewayClient(private val endpoint: URI) {\n  private val client = HttpClient.newHttpClient()\n  fun fetchRates(payload: String): String {\n    val req = HttpRequest.newBuilder(endpoint)\n      .header(\"Content-Type\", \"application/json\")\n      .POST(HttpRequest.BodyPublishers.ofString(payload))\n      .build()\n    return client.send(req, HttpResponse.BodyHandlers.ofString()).body()\n  }\n}\n"
+  }
+}

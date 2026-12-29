@@ -1,0 +1,10 @@
+{
+  "base": {
+    "src/main/java/com/acme/pricing/CheckoutSummary.java": "package com.acme.pricing;\npublic class CheckoutSummary {\n  public long platformFee(long subtotalCents, int rateBps) {\n    return DiscountCalculator.computeFeeCents(subtotalCents, rateBps);\n  }\n}\n",
+    "src/main/java/com/acme/pricing/DiscountCalculator.java": "package com.acme.pricing;\npublic final class DiscountCalculator {\n  private DiscountCalculator() {}\n  public static long computeFeeCents(long subtotalCents, int rateBps) {\n    if (subtotalCents <= 0 || rateBps <= 0) return 0L;\n    long scaled = Math.multiplyExact(subtotalCents, (long) rateBps);\n    return (scaled + 5_000L) / 10_000L;\n  }\n}\n"
+  },
+  "head": {
+    "src/main/java/com/acme/pricing/CheckoutSummary.java": "package com.acme.pricing;\npublic class CheckoutSummary {\n  public long platformFee(long subtotalCents, int rateBps) {\n    return DiscountCalculator.computeFeeCents(subtotalCents, rateBps);\n  }\n}\n",
+    "src/main/java/com/acme/pricing/DiscountCalculator.java": "package com.acme.pricing;\npublic final class DiscountCalculator {\n  private static final long BASIS_POINTS_DIVISOR = 10_000L;\n  private static final long HALF_BASIS_POINTS = BASIS_POINTS_DIVISOR / 2L;\n  private DiscountCalculator() {}\n  public static long computeFeeCents(long subtotalCents, int rateBps) {\n    if (subtotalCents <= 0 || rateBps <= 0) return 0L;\n    return divideRoundHalfUp(Math.multiplyExact(subtotalCents, (long) rateBps));\n  }\n  private static long divideRoundHalfUp(long scaledAmount) {\n    return (scaledAmount + HALF_BASIS_POINTS) / BASIS_POINTS_DIVISOR;\n  }\n}\n"
+  }
+}

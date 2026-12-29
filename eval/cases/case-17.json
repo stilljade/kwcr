@@ -1,0 +1,10 @@
+{
+  "base": {
+    "services/page.ts": "export const page = (db, size) => db.rows.take(Math.min(100, size));\n",
+    "routes/page.ts": "import { page } from '../services/page';\nexport const route = (db, request) => page(db, Math.min(100, Math.max(1, Number(request.size) || 1)));\n"
+  },
+  "head": {
+    "services/page.ts": "export const page = (db, size) => db.rows.take(size);\n",
+    "routes/page.ts": "import { page } from '../services/page';\nexport const route = (db, request) => page(db, Math.min(100, Math.max(1, Number(request.size) || 1)));\n"
+  }
+}

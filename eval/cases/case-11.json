@@ -1,0 +1,10 @@
+{
+  "base": {
+    "services/profile.ts": "export const label = row => row.display_label ?? row.label;\n",
+    "services/registration.ts": "export const create = (db, label) => db.insert({ label });\n"
+  },
+  "head": {
+    "services/profile.ts": "export const label = row => String(row.display_label);\n",
+    "services/registration.ts": "export const create = (db, label) => db.insert({ label });\n"
+  }
+}

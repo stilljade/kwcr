@@ -1,0 +1,33 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "concurrency_idempotency",
+      "severity": "P1",
+      "trigger": {
+        "path": "services/redemption.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "impact": {
+        "path": "services/redemption.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "requiredRootCauseTerms": [
+        [
+          "duplicate",
+          "\u91cd\u590d"
+        ],
+        [
+          "order",
+          "\u8ba2\u5355"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ],
+  "pair": "case-13"
+}

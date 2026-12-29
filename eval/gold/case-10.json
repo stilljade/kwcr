@@ -1,0 +1,44 @@
+{
+  "group": "mechanism",
+  "findings": [
+    {
+      "category": "performance_unbounded",
+      "severity": "P1",
+      "trigger": {
+        "path": "services/page.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 1
+      },
+      "impact": {
+        "path": "services/page.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 1
+      },
+      "requiredRootCauseTerms": [
+        [
+          "limit",
+          "cap",
+          "\u4e0a\u9650",
+          "\u65e0\u754c"
+        ],
+        [
+          "size",
+          "page",
+          "\u5206\u9875"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true,
+      "altImpacts": [
+        {
+          "path": "routes/page.ts",
+          "side": "head",
+          "startLine": 2,
+          "endLine": 2
+        }
+      ]
+    }
+  ],
+  "pair": "case-17"
+}

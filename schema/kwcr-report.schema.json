@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "kwcr-report.schema.json",
+  "title": "kwcr check --json report",
+  "description": "Output contract for the stdout JSON document produced by `kwcr check ... --json`. Consumers should check that the major version of `schemaVersion` is 1 and ignore unknown fields. Versioning rules: adding optional fields is a minor version (1.x); removing or renaming fields, changing field semantics, or changing the meaning of enum values is a major version (2.0). Object schemas intentionally do not set additionalProperties: false so future minor versions remain forward compatible.",
+  "type": "object",
+  "required": ["schemaVersion", "status", "exitCode", "findings", "summary", "coverage", "limitations", "usage"],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.4",
+      "description": "Contract version of this JSON document. Check the major version before interpreting fields."
+    },
+    "status": {
+      "enum": ["COMPLETE", "PARTIAL", "STALE", "FAILED"],
+      "description": "Overall review outcome. COMPLETE means the review ran to completion; any other status is not a pass."
+    },
+    "exitCode": {
+      "enum": [0, 1, 2, 3],
+      "description": "Process exit code: 0 pass, 1 verified blocking finding, 2 incomplete/partial/stale/interrupted, 3 configuration or execution failure."
+    },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" },
+      "description": "Review findings, including verified and suspected items."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Human-readable summary of the review."
+    },
+    "coverage": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/fileCoverage" },
+      "description": "Per-file coverage outcomes."
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Known review limitations for this run."
+    },
+    "usage": {
+      "$ref": "#/$defs/usage",
+      "description": "Model token and cost accounting for this run."
+    },
+    "suppressedCount": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of non-secret findings suppressed by policy ignoreIds or baseline."
+    },
+    "meta": { "$ref": "#/$defs/reviewMeta" },
+    "reReview": { "$ref": "#/$defs/reReviewSummary" },
+    "shards": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Number of review shards executed when sharded review was activated."
+    }
+  },
+  "$defs": {
+    "reviewMeta": {
+      "type": "object",
+      "required": ["repoHash", "mode", "policyHash"],
+      "properties": {
+        "repoHash": { "type": "string" },
+        "mode": { "enum": ["working", "staged", "commit", "range"] },
+        "baseSha": { "type": "string" },
+        "headSha": { "type": "string" },
+        "policyHash": { "type": "string" }
+      }
+    },
+    "reReviewSummary": {
+      "type": "object",
+      "required": ["strategy", "recheckedFiles", "carriedOverFiles", "resolutions", "newFindingIds"],
+      "properties": {
+        "strategy": { "enum": ["incremental", "full_with_prior", "full_fallback"] },
+        "previousHeadSha": { "type": "string" },
+        "fallbackReason": { "type": "string" },
+        "recheckedFiles": { "type": "integer", "minimum": 0 },
+        "carriedOverFiles": { "type": "integer", "minimum": 0 },
+        "resolutions": { "type": "array", "items": { "$ref": "#/$defs/findingResolution" } },
+        "newFindingIds": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "findingResolution": {
+      "type": "object",
+      "required": ["prevId", "severity", "category", "symbolOrKey", "status", "evidenceIds", "note"],
+      "properties": {
+        "prevId": { "type": "string" },
+        "severity": { "enum": ["P0", "P1"] },
+        "category": { "$ref": "#/$defs/finding/properties/category" },
+        "symbolOrKey": { "type": "string" },
+        "status": { "enum": ["fixed", "still_open", "worsened", "unverified"] },
+        "evidenceIds": { "type": "array", "items": { "type": "string" } },
+        "note": { "type": "string" }
+      }
+    },
+    "codeAnchor": {
+      "type": "object",
+      "description": "A source location anchored to one side of the diff. Unknown fields may be added in future 1.x versions.",
+      "required": ["path", "side", "startLine", "endLine", "code"],
+      "properties": {
+        "path": { "type": "string" },
+        "side": { "enum": ["base", "head"] },
+        "startLine": { "type": "integer", "minimum": 1 },
+        "endLine": { "type": "integer", "minimum": 1 },
+        "code": { "type": "string" }
+      }
+    },
+    "guardCheck": {
+      "type": "object",
+      "description": "Whether a guard or regression check was performed and its supporting evidence. Unknown fields may be added in future 1.x versions.",
+      "required": ["checked", "evidenceIds", "note"],
+      "properties": {
+        "checked": { "type": "boolean" },
+        "evidenceIds": { "type": "array", "items": { "type": "string" } },
+        "note": { "type": "string" }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "description": "A single review finding. Unknown fields may be added in future 1.x versions.",
+      "required": [
+        "id", "symbolOrKey", "severity", "status", "attribution", "category",
+        "triggerAnchor", "impactAnchor", "change", "trigger", "impact", "regression",
+        "evidenceIds", "guardCheck", "title", "recommendation"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "symbolOrKey": { "type": "string" },
+        "severity": { "enum": ["P0", "P1", "P2"] },
+        "status": { "enum": ["verified", "suspected"] },
+        "attribution": { "enum": ["introduced", "worsened", "pre_existing", "unknown"] },
+        "category": {
+          "enum": [
+            "concurrency_idempotency",
+            "partial_failure_state",
+            "performance_unbounded",
+            "schema_gray_compat",
+            "security_auth_injection",
+            "io_timeout_resource_leak",
+            "secret_leak",
+            "config_infra_risk",
+            "logic_null_bounds",
+            "contract_ref_break",
+            "lifecycle_state_bug"
+          ]
+        },
+        "triggerAnchor": { "$ref": "#/$defs/codeAnchor" },
+        "impactAnchor": { "$ref": "#/$defs/codeAnchor" },
+        "change": { "type": "string" },
+        "trigger": { "type": "string" },
+        "impact": { "type": "string" },
+        "regression": { "type": "string" },
+        "evidenceIds": { "type": "array", "items": { "type": "string" } },
+        "guardCheck": { "$ref": "#/$defs/guardCheck" },
+        "title": { "type": "string" },
+        "recommendation": { "type": "string" }
+      }
+    },
+    "fileCoverage": {
+      "type": "object",
+      "description": "Coverage status for one file. Unknown fields may be added in future 1.x versions.",
+      "required": ["path", "status"],
+      "properties": {
+        "carriedOver": { "type": "boolean", "description": "Reused based on identical Git blob and mode." },
+        "path": { "type": "string" },
+        "status": {
+          "enum": [
+            "checked",
+            "skipped_binary",
+            "skipped_generated",
+            "skipped_lockfile",
+            "skipped_budget",
+            "skipped_sensitive",
+            "unsupported_lfs",
+            "unsupported_submodule"
+          ]
+        }
+      }
+    },
+    "usage": {
+      "type": "object",
+      "description": "Token and cost usage for the review. Unknown fields may be added in future 1.x versions.",
+      "required": [
+        "requests", "promptTokens", "cacheHitTokens", "cacheMissTokens",
+        "completionTokens", "reasoningTokens", "estimatedCostUsd", "unknownBilling"
+      ],
+      "properties": {
+        "requests": { "type": "integer", "minimum": 0 },
+        "promptTokens": { "type": "integer", "minimum": 0 },
+        "cacheHitTokens": { "type": "integer", "minimum": 0 },
+        "cacheMissTokens": { "type": "integer", "minimum": 0 },
+        "completionTokens": { "type": "integer", "minimum": 0 },
+        "reasoningTokens": { "type": "integer", "minimum": 0 },
+        "estimatedCostCny": { "type": ["number", "null"], "description": "Estimated cost in Chinese Yuan (CNY) when billed in CNY, otherwise null." },
+        "estimatedCostUsd": { "type": ["number", "null"] },
+        "unknownBilling": { "type": "boolean" }
+      }
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "group": "mechanism",
+  "findings": [
+    {
+      "category": "io_timeout_resource_leak",
+      "severity": "P1",
+      "trigger": {
+        "path": "services/catalog-client.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 1
+      },
+      "impact": {
+        "path": "services/catalog-client.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 1
+      },
+      "requiredRootCauseTerms": [
+        [
+          "timeout",
+          "deadline",
+          "\u8d85\u65f6"
+        ],
+        [
+          "hang",
+          "wait",
+          "\u7b49\u5f85",
+          "\u5360\u7528"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ],
+  "pair": "case-16"
+}

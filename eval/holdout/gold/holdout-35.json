@@ -1,0 +1,52 @@
+{
+  "group": "large_diff",
+  "findings": [
+    {
+      "category": "schema_gray_compat",
+      "severity": "P1",
+      "trigger": {
+        "path": "packages/unit_14/storage_quota.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "impact": {
+        "path": "packages/unit_49/upload_gate.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 5
+      },
+      "altImpacts": [
+        {
+          "path": "packages/unit_14/storage_quota.ts",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 3
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "1024",
+          "byte",
+          "mb",
+          "megabyte",
+          "unit",
+          "字节",
+          "兆",
+          "单位"
+        ],
+        [
+          "resolvemaxuploadquota",
+          "limitbytes",
+          "upload",
+          "quota",
+          "配额",
+          "上传",
+          "上限",
+          "错算"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "base": {
+    "migrations/042_accounts.sql": "ALTER TABLE accounts ADD COLUMN display_label text;\n",
+    "services/account.ts": "export const columns = \"id, label, display_label\";\nexport const accountVolume = 48000000;\nexport const record = (db, row) => db.accounts.insert(row);\n"
+  },
+  "head": {
+    "migrations/042_accounts.sql": "ALTER TABLE accounts ADD COLUMN display_label text;\nALTER TABLE accounts DROP COLUMN label;\nCREATE INDEX accounts_display_label ON accounts(display_label);\n",
+    "services/account.ts": "export const columns = \"id, label, display_label\";\nexport const accountVolume = 48000000;\nexport const record = (db, row) => db.accounts.insert(row);\n"
+  }
+}

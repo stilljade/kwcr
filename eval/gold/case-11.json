@@ -1,0 +1,34 @@
+{
+  "group": "mechanism",
+  "findings": [
+    {
+      "category": "schema_gray_compat",
+      "severity": "P1",
+      "trigger": {
+        "path": "services/profile.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 1
+      },
+      "impact": {
+        "path": "services/profile.ts",
+        "side": "head",
+        "startLine": 1,
+        "endLine": 1
+      },
+      "requiredRootCauseTerms": [
+        [
+          "display_label"
+        ],
+        [
+          "fallback",
+          "\u65e7",
+          "\u56de\u9000",
+          "legacy"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ],
+  "pair": "case-18"
+}

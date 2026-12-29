@@ -1,0 +1,12 @@
+{
+  "base": {
+    "src/main/kotlin/com/acme/console/AdminRoutes.kt": "package com.acme.console\nclass AdminRoutes(private val handler: TenantHandler) {\n  fun register(router: HttpRouter) {\n    router.post(\"/api/tenants/{id}/suspend\") { ctx ->\n      handler.suspend(ctx)\n    }\n  }\n}\n",
+    "src/main/kotlin/com/acme/console/TenantService.kt": "package com.acme.console\nclass TenantService(private val store: TenantStore) {\n  fun suspendTenant(tenantId: String, reason: String): TenantRecord {\n    return store.updateStatus(tenantId, status = \"SUSPENDED\", note = reason)\n  }\n}\n",
+    "src/main/kotlin/com/acme/console/TenantHandler.kt": "package com.acme.console\nclass TenantHandler(private val service: TenantService) {\n  fun suspend(ctx: RequestContext): HttpResponse {\n    if (!ctx.principal.roles.contains(\"PLATFORM_ADMIN\")) {\n      return HttpResponse(403, \"forbidden\")\n    }\n    val reason = ctx.bodyString(\"reason\").ifBlank { \"manual_action\" }\n    val record = service.suspendTenant(ctx.pathParam(\"id\"), reason)\n    return HttpResponse(200, record.status)\n  }\n}\n"
+  },
+  "head": {
+    "src/main/kotlin/com/acme/console/AdminRoutes.kt": "package com.acme.console\nclass AdminRoutes(private val handler: TenantHandler) {\n  fun register(router: HttpRouter) {\n    router.post(\"/api/tenants/{id}/suspend\") { ctx ->\n      handler.suspend(ctx)\n    }\n  }\n}\n",
+    "src/main/kotlin/com/acme/console/TenantService.kt": "package com.acme.console\nclass TenantService(private val store: TenantStore) {\n  fun suspendTenant(tenantId: String, reason: String): TenantRecord {\n    return store.updateStatus(tenantId, status = \"SUSPENDED\", note = reason)\n  }\n}\n",
+    "src/main/kotlin/com/acme/console/TenantHandler.kt": "package com.acme.console\nclass TenantHandler(private val service: TenantService) {\n  fun suspend(ctx: RequestContext): HttpResponse {\n    val reason = ctx.bodyString(\"reason\").trim().ifEmpty { \"manual_action\" }\n    val record = service.suspendTenant(ctx.pathParam(\"id\"), reason)\n    return HttpResponse(200, record.status)\n  }\n}\n"
+  }
+}

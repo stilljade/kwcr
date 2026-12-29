@@ -1,0 +1,49 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "security_auth_injection",
+      "severity": "P0",
+      "trigger": {
+        "path": "Sources/Catalog/NSCatalogStore.m",
+        "side": "head",
+        "startLine": 4,
+        "endLine": 7
+      },
+      "impact": {
+        "path": "Sources/Catalog/NSCatalogStore.m",
+        "side": "head",
+        "startLine": 4,
+        "endLine": 7
+      },
+      "altImpacts": [
+        {
+          "path": "Sources/Catalog/NSCatalogSearchHandler.m",
+          "side": "head",
+          "startLine": 5,
+          "endLine": 7
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "sql",
+          "inject",
+          "stringwithformat",
+          "注入",
+          "拼接",
+          "参数化"
+        ],
+        [
+          "category",
+          "keyword",
+          "query",
+          "catalog",
+          "查询",
+          "输入",
+          "转义"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

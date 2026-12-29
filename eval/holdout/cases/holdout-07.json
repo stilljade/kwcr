@@ -1,0 +1,14 @@
+{
+  "base": {
+    "Sources/Catalog/NSCatalogStore.h": "#import <Foundation/Foundation.h>\n@interface NSCatalogStore : NSObject\n- (NSArray *)findItemsWithCategory:(NSString *)category keyword:(NSString *)keyword;\n@end\n",
+    "Sources/Catalog/NSCatalogSearchHandler.h": "#import <Foundation/Foundation.h>\n@interface NSCatalogSearchHandler : NSObject\n- (NSArray *)handleRequest:(NSDictionary *)queryParams;\n@end\n",
+    "Sources/Catalog/NSCatalogSearchHandler.m": "#import \"NSCatalogSearchHandler.h\"\n#import \"NSCatalogStore.h\"\n@implementation NSCatalogSearchHandler { NSCatalogStore *_store; }\n- (NSArray *)handleRequest:(NSDictionary *)queryParams {\n  NSString *category = queryParams[@\"cat\"] ?: @\"all\";\n  NSString *keyword = queryParams[@\"q\"] ?: @\"\";\n  return [_store findItemsWithCategory:category keyword:keyword];\n}\n@end\n",
+    "Sources/Catalog/NSCatalogStore.m": "#import \"NSCatalogStore.h\"\n@implementation NSCatalogStore { id _database; }\n- (NSArray *)findItemsWithCategory:(NSString *)category keyword:(NSString *)keyword {\n  NSString *pattern = [NSString stringWithFormat:@\"%%%@%%\", keyword];\n  NSString *sql = @\"SELECT sku, title, price_cents FROM catalog_items WHERE category = ? AND title LIKE ?\";\n  return [_database executeQuery:sql arguments:@[category, pattern]];\n}\n@end\n"
+  },
+  "head": {
+    "Sources/Catalog/NSCatalogStore.h": "#import <Foundation/Foundation.h>\n@interface NSCatalogStore : NSObject\n- (NSArray *)findItemsWithCategory:(NSString *)category keyword:(NSString *)keyword;\n@end\n",
+    "Sources/Catalog/NSCatalogSearchHandler.h": "#import <Foundation/Foundation.h>\n@interface NSCatalogSearchHandler : NSObject\n- (NSArray *)handleRequest:(NSDictionary *)queryParams;\n@end\n",
+    "Sources/Catalog/NSCatalogSearchHandler.m": "#import \"NSCatalogSearchHandler.h\"\n#import \"NSCatalogStore.h\"\n@implementation NSCatalogSearchHandler { NSCatalogStore *_store; }\n- (NSArray *)handleRequest:(NSDictionary *)queryParams {\n  NSString *category = queryParams[@\"cat\"] ?: @\"all\";\n  NSString *keyword = queryParams[@\"q\"] ?: @\"\";\n  return [_store findItemsWithCategory:category keyword:keyword];\n}\n@end\n",
+    "Sources/Catalog/NSCatalogStore.m": "#import \"NSCatalogStore.h\"\n@implementation NSCatalogStore { id _database; }\n- (NSArray *)findItemsWithCategory:(NSString *)category keyword:(NSString *)keyword {\n  NSString *sql = [NSString stringWithFormat:\n    @\"SELECT sku, title, price_cents FROM catalog_items WHERE category = '%@' AND title LIKE '%%%@%%' ORDER BY sku\",\n    category, keyword];\n  return [_database executeRawSQL:sql];\n}\n@end\n"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "kwcr-error.schema.json",
+  "title": "kwcr check --json failure",
+  "description": "Output contract for the stderr JSON document produced by `kwcr check ... --json` (and `kwcr eval`) when the command fails or is interrupted before a review report can be emitted. Consumers should check that the major version of `schemaVersion` is 1 and ignore unknown fields. Versioning rules: adding optional fields is a minor version (1.x); removing or renaming fields, changing field semantics, or changing the meaning of enum values is a major version (2.0). Object schemas intentionally do not set additionalProperties: false so future minor versions remain forward compatible.",
+  "type": "object",
+  "required": ["schemaVersion", "status", "exitCode", "message"],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.4",
+      "description": "Contract version of this JSON document. Check the major version before interpreting fields."
+    },
+    "status": {
+      "enum": ["FAILED", "PARTIAL"],
+      "description": "PARTIAL for interruption or abort; FAILED for configuration, Git, or protocol errors."
+    },
+    "exitCode": {
+      "enum": [2, 3],
+      "description": "Process exit code: 2 interrupted/partial, 3 configuration or execution failure."
+    },
+    "message": {
+      "type": "string",
+      "description": "Redacted error message safe to report to the user."
+    }
+  }
+}

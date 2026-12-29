@@ -1,0 +1,71 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "security_auth_injection",
+      "severity": "P0",
+      "trigger": {
+        "path": "src/main/kotlin/com/acme/console/TenantHandler.kt",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 5
+      },
+      "altTriggers": [
+        {
+          "path": "src/main/kotlin/com/acme/console/TenantHandler.kt",
+          "side": "base",
+          "startLine": 4,
+          "endLine": 6
+        }
+      ],
+      "impact": {
+        "path": "src/main/kotlin/com/acme/console/TenantHandler.kt",
+        "side": "head",
+        "startLine": 4,
+        "endLine": 5
+      },
+      "altImpacts": [
+        {
+          "path": "src/main/kotlin/com/acme/console/AdminRoutes.kt",
+          "side": "head",
+          "startLine": 4,
+          "endLine": 5
+        },
+        {
+          "path": "src/main/kotlin/com/acme/console/TenantService.kt",
+          "side": "head",
+          "startLine": 3,
+          "endLine": 4
+        }
+      ],
+      "requiredRootCauseTerms": [
+        [
+          "platform_admin",
+          "admin",
+          "role",
+          "auth",
+          "permission",
+          "管理员",
+          "角色",
+          "权限",
+          "鉴权",
+          "未授权",
+          "越权"
+        ],
+        [
+          "suspend",
+          "tenant",
+          "403",
+          "bypass",
+          "停用",
+          "冻结",
+          "封禁",
+          "租户",
+          "绕过",
+          "任意"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}

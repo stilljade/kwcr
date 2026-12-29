@@ -1,0 +1,44 @@
+{
+  "group": "business",
+  "findings": [
+    {
+      "category": "partial_failure_state",
+      "severity": "P1",
+      "trigger": {
+        "path": "services/allocation.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "impact": {
+        "path": "services/allocation.ts",
+        "side": "head",
+        "startLine": 3,
+        "endLine": 3
+      },
+      "requiredRootCauseTerms": [
+        [
+          "transaction",
+          "\u4e8b\u52a1",
+          "atomic"
+        ],
+        [
+          "rollback",
+          "persist",
+          "\u6b8b\u7559",
+          "\u56de\u6eda"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true,
+      "altImpacts": [
+        {
+          "path": "routes/orders.ts",
+          "side": "head",
+          "startLine": 2,
+          "endLine": 2
+        }
+      ]
+    }
+  ],
+  "pair": "case-14"
+}

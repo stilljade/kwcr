@@ -1,0 +1,9 @@
+{
+  "base": {
+    "services/labels.ts": "export const formatLabel = (parcel) => parcel.code.toUpperCase();\n",
+    "routes/parcel.ts": "import { formatLabel } from '../services/labels';\nexport const route = parcel => formatLabel(parcel);\n"
+  },
+  "head": {
+    "routes/parcel.ts": "import { formatLabel } from '../services/labels';\nexport const route = parcel => formatLabel(parcel);\n"
+  }
+}

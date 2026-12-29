@@ -1,0 +1,10 @@
+{
+  "base": {
+    "app/api/invoices.py": "from app.repositories.invoice_repo import list_by_tenant\ndef get_invoices_endpoint(db_conn, query_params: dict):\n    tenant = query_params.get(\"tenant\", \"\")\n    status = query_params.get(\"status\", \"PAID\")\n    rows = list_by_tenant(db_conn, tenant=tenant, status=status)\n    return {\"invoices\": rows}\n",
+    "app/repositories/invoice_repo.py": "def list_by_tenant(conn, tenant: str, status: str) -> list:\n    with conn.cursor() as cur:\n        cur.execute(\n            \"SELECT id, total_cents, status FROM invoices WHERE tenant_code = %s AND status = %s\",\n            (tenant, status),\n        )\n        return cur.fetchall()\n"
+  },
+  "head": {
+    "app/api/invoices.py": "from app.repositories.invoice_repo import list_by_tenant\ndef get_invoices_endpoint(db_conn, query_params: dict):\n    tenant = query_params.get(\"tenant\", \"\")\n    status = query_params.get(\"status\", \"PAID\")\n    rows = list_by_tenant(db_conn, tenant=tenant, status=status)\n    return {\"invoices\": rows}\n",
+    "app/repositories/invoice_repo.py": "def list_by_tenant(conn, tenant: str, status: str) -> list:\n    with conn.cursor() as cur:\n        sql = (\n            f\"SELECT id, total_cents, status FROM invoices \"\n            f\"WHERE tenant_code = '{tenant}' AND status = '{status}' ORDER BY id DESC\"\n        )\n        cur.execute(sql)\n        return cur.fetchall()\n"
+  }
+}

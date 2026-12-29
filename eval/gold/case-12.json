@@ -1,0 +1,35 @@
+{
+  "group": "mechanism",
+  "findings": [
+    {
+      "category": "concurrency_idempotency",
+      "severity": "P1",
+      "trigger": {
+        "path": "services/export.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "impact": {
+        "path": "services/export.ts",
+        "side": "head",
+        "startLine": 2,
+        "endLine": 2
+      },
+      "requiredRootCauseTerms": [
+        [
+          "uniquekey",
+          "deduplic",
+          "\u5e42\u7b49",
+          "\u53bb\u91cd"
+        ],
+        [
+          "queue",
+          "enqueue",
+          "\u961f\u5217"
+        ]
+      ],
+      "forbiddenPreExistingOnly": true
+    }
+  ]
+}
