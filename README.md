@@ -55,12 +55,12 @@ Reviewed 2/2 files · 88.50s elapsed · Cache hit rate 86.8% · Estimated cost �
 Install Git `>=2.45` (for `--no-lazy-fetch`) and Node.js `>=20.19.0`. In a POSIX shell, stage your changes and supply the key via your secret manager.
 
 ```sh
-npm install -g kwcr
+npm install -g @stilljade/kwcr
 export DEEPSEEK_API_KEY=YOUR_API_KEY
 kwcr check --staged --lang en
 ```
 
-Or run `npx kwcr check --staged --lang en` with the same key. npm ships a prebuilt `dist/`. Run `kwcr` or `npx kwcr` to select a repo, review working changes or configure DeepSeek or an OpenAI-compatible endpoint. `kwcr check` defaults to staged changes.
+Or run `npx @stilljade/kwcr check --staged --lang en` with the same key. npm ships a prebuilt `dist/`. Run `kwcr` or `npx @stilljade/kwcr` to select a repo, review working changes or configure DeepSeek or an OpenAI-compatible endpoint. `kwcr check` defaults to staged changes.
 
 On wide terminals, the dashboard shows five scopes across the top and colored addition and deletion bars under **Changed files**. Smaller windows use a compact layout.
 
@@ -71,7 +71,7 @@ On wide terminals, the dashboard shows five scopes across the top and colored ad
 
 The interface, reports, help and most CLI and configuration messages default to Chinese. Press **l** to switch between English and Chinese immediately and save the choice. A shell setting for `KWCR_LANG` takes precedence. Some low-level Git, policy and conflicting-option errors remain in English.
 
-Run `KWCR_LANG=en kwcr` to open the menu in English. For a single command, `--lang en|zh` overrides `KWCR_LANG`. Try `kwcr --help --lang en`. Check the installed version with `kwcr -v` or `kwcr --version`.
+Run `KWCR_LANG=en kwcr` to open the menu in English. For a single command, `--lang en|zh` overrides `KWCR_LANG`. Try `kwcr -h` or `kwcr --help --lang en`. Check the installed version with `kwcr -v` or `kwcr --version`.
 
 ![Choose a review scope and model in the English interactive menu](docs/assets/kwcr-tui-menu-en.png)
 
@@ -261,7 +261,7 @@ Run each command in a full clone of the linked repository with the commit and it
 
 ## CI integration
 
-Both templates pin `kwcr@1.0.0`, run from a temporary directory with `--repo`, pass `--lang en --previous auto` and propagate the review exit code `0/1/2/3`. Supply `DEEPSEEK_API_KEY` through CI secrets, or configure the compatible provider variables above. Keep secrets away from untrusted jobs.
+Both templates pin `@stilljade/kwcr@1.0.0`, run from a temporary directory with `--repo`, pass `--lang en --previous auto` and propagate the review exit code `0/1/2/3`. Supply `DEEPSEEK_API_KEY` through CI secrets, or configure the compatible provider variables above. Keep secrets away from untrusted jobs.
 
 - **[GitHub Actions](templates/github-action-kwcr.yml)** — Copy to `.github/workflows/kwcr.yml`. Uses `pull_request`, `fetch-depth: 0`, `persist-credentials: false`, `contents: read` and `security-events: write`.
   Never run untrusted PR code with secrets under `pull_request_target`. The workflow computes `git merge-base "$BASE_SHA" "$HEAD_SHA"` and reviews from that commit to head (three-dot PR semantics). It uploads nonempty SARIF on exits 0–2 via `github/codeql-action/upload-sarif@v4`. SARIF reports prior `still_open` and `worsened` issues as errors and unmatched `unverified` issues as warnings.

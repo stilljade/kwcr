@@ -276,11 +276,13 @@ test('report vocabulary, exit codes and source budgets', () => {
 
 test('package manifest and license declare the npm release contract', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.name, 'kwcr');
+  assert.equal(pkg.name, '@stilljade/kwcr');
+  assert.equal(pkg.bin.kwcr, 'bin/kwcr.mjs');
   assert.match(pkg.version, /^\d+\.\d+\.\d+(?:[-+].+)?$/);
   assert(!pkg.files.some((entry: string) => /^([.]\/)?docs(\/|$)/.test(entry)));
   assert.equal(pkg.license, 'MIT');
   assert.notEqual(pkg.private, true);
+  assert.equal(pkg.publishConfig?.access, 'public');
   assert.equal(pkg.engines.node, '>=20.19.0');
   assert.deepEqual(Object.keys(pkg.dependencies), ['zod']);
   assert.equal(pkg.scripts['test:invariants'], 'node --import tsx --test tests/redblue-invariants.test.ts');
@@ -314,7 +316,7 @@ test('CI templates preserve review verdicts, safe triggers, and checkout history
   assert.match(gitlab, /KWCR_REPORT_DIR="\$KWCR_TMP\/reports"/);
   assert.match(gitlab, /artifacts:\s+when: always\s+paths:\s+- kwcr-report\.json/);
   for (const text of [github, gitlab]) {
-    assert.match(text, /npx --yes kwcr@1\.0\.0 check --range .* --lang en --previous auto/);
+    assert.match(text, /npx --yes @stilljade\/kwcr@1\.0\.0 check --range .* --lang en --previous auto/);
     assert.match(text, /\|\| KWCR_EXIT=\$\?/);
     assert.match(text, /exit "\$KWCR_EXIT"/);
   }

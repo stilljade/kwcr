@@ -42,7 +42,7 @@ jobs:
           MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
           cd "$RUNNER_TEMP"
           KWCR_EXIT=0
-          npx --yes kwcr@1.0.0 check --range "${MERGE_BASE}..${HEAD_SHA}" --lang en --previous auto --sarif --repo "$GITHUB_WORKSPACE/reviewed" > kwcr.sarif || KWCR_EXIT=$?
+          npx --yes @stilljade/kwcr@1.0.0 check --range "${MERGE_BASE}..${HEAD_SHA}" --lang en --previous auto --sarif --repo "$GITHUB_WORKSPACE/reviewed" > kwcr.sarif || KWCR_EXIT=$?
           echo "KWCR_EXIT=$KWCR_EXIT" >> "$GITHUB_ENV"
           if [ "$KWCR_EXIT" -ne 3 ] && [ -s kwcr.sarif ]; then
             mv kwcr.sarif "$GITHUB_WORKSPACE/kwcr.sarif"

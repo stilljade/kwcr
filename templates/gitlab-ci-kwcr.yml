@@ -13,7 +13,7 @@ kwcr:
       export KWCR_REPORT_DIR="$KWCR_TMP/reports"
       cd "$KWCR_TMP"
       KWCR_EXIT=0
-      npx --yes kwcr@1.0.0 check --range "${CI_MERGE_REQUEST_DIFF_BASE_SHA}..${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}" --lang en --previous auto --json --repo "$CI_PROJECT_DIR" > kwcr-report.json || KWCR_EXIT=$?
+      npx --yes @stilljade/kwcr@1.0.0 check --range "${CI_MERGE_REQUEST_DIFF_BASE_SHA}..${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}" --lang en --previous auto --json --repo "$CI_PROJECT_DIR" > kwcr-report.json || KWCR_EXIT=$?
       # GitLab collects artifacts from the checkout. The review archive stays outside it.
       cp -T --remove-destination kwcr-report.json "$CI_PROJECT_DIR/kwcr-report.json"
       exit "$KWCR_EXIT"

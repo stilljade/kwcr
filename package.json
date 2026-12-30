@@ -1,15 +1,16 @@
 {
-  "name": "kwcr",
+  "name": "@stilljade/kwcr",
   "version": "1.0.0",
   "description": "Physically read-only, evidence-verified Git code review CLI agent with a single runtime dependency.",
   "license": "MIT",
+  "publishConfig": { "access": "public" },
   "files": ["bin/", "dist/", "schema/", "templates/", "LICENSE", "README.md", "README.zh-CN.md"],
   "repository": { "type": "git", "url": "git+https://github.com/stilljade/kwcr.git" },
   "homepage": "https://github.com/stilljade/kwcr#readme",
   "bugs": { "url": "https://github.com/stilljade/kwcr/issues" },
   "keywords": ["code-review", "ai-agent", "cli", "git", "sarif", "deepseek", "openai", "static-analysis"],
   "type": "module",
-  "bin": { "kwcr": "./bin/kwcr.mjs" },
+  "bin": { "kwcr": "bin/kwcr.mjs" },
   "engines": { "node": ">=20.19.0" },
   "scripts": {
     "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc -p tsconfig.build.json",

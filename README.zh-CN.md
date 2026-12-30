@@ -55,12 +55,12 @@ Reviewed 2/2 files · 88.50s elapsed · Cache hit rate 86.8% · Estimated cost �
 安装 Git `>=2.45`（`--no-lazy-fetch` 所需）和 Node.js `>=20.19.0`。在有暂存变更的仓库里打开 POSIX shell，用密钥管理工具替换占位符。
 
 ```sh
-npm install -g kwcr
+npm install -g @stilljade/kwcr
 export DEEPSEEK_API_KEY=YOUR_API_KEY
 kwcr check --staged --lang en
 ```
 
-也可用同一密钥运行 `npx kwcr check --staged --lang en`，无需全局安装。npm 包内含预编译的 `dist/`。运行 `kwcr` 或 `npx kwcr` 可选择仓库、审查工作区、配置 DeepSeek 或 OpenAI 兼容端点。`kwcr check` 默认审查暂存区。
+也可用同一密钥运行 `npx @stilljade/kwcr check --staged --lang en`，无需全局安装。npm 包内含预编译的 `dist/`。运行 `kwcr` 或 `npx @stilljade/kwcr` 可选择仓库、审查工作区、配置 DeepSeek 或 OpenAI 兼容端点。`kwcr check` 默认审查暂存区。
 
 宽屏首页顶部显示五种审查范围，下方的**变更文件预览**用彩色条形图显示各文件的增删行数。窗口较小时，首页会自动精简布局。
 
@@ -71,7 +71,7 @@ kwcr check --staged --lang en
 
 交互界面、报告、帮助和主要的命令行及配置提示默认使用中文。按 **l** 可即时切换中英文并保存，终端环境变量 `KWCR_LANG` 优先于已保存的选择。部分底层 Git、策略和参数冲突报错仍使用英文。
 
-运行 `KWCR_LANG=en kwcr` 可直接打开英文菜单。单次命令可用 `--lang en|zh` 覆盖 `KWCR_LANG`，例如 `kwcr --help --lang en`。运行 `kwcr -v` 或 `kwcr --version` 查看已安装的版本。
+运行 `KWCR_LANG=en kwcr` 可直接打开英文菜单。单次命令可用 `--lang en|zh` 覆盖 `KWCR_LANG`，例如 `kwcr -h` 或 `kwcr --help --lang en`。运行 `kwcr -v` 或 `kwcr --version` 查看已安装的版本。
 
 ![在中文交互菜单中选择审查范围和模型](docs/assets/kwcr-tui-menu-zh.png)
 
@@ -260,7 +260,7 @@ B 引入缺陷，F 修复缺陷。命中目标回归即计入召回，包含 P2�
 
 ## CI 集成
 
-两份模板均固定使用 `kwcr@1.0.0`，从临时目录运行，通过 `--repo` 指定仓库，传入 `--lang en --previous auto`，保留原始退出码 `0/1/2/3`。请通过 CI 密钥管理配置 `DEEPSEEK_API_KEY`，或按上表配置兼容服务。不要向不可信任务提供密钥。
+两份模板均固定使用 `@stilljade/kwcr@1.0.0`，从临时目录运行，通过 `--repo` 指定仓库，传入 `--lang en --previous auto`，保留原始退出码 `0/1/2/3`。请通过 CI 密钥管理配置 `DEEPSEEK_API_KEY`，或按上表配置兼容服务。不要向不可信任务提供密钥。
 
 - **[GitHub Actions](templates/github-action-kwcr.yml)** — 复制到 `.github/workflows/kwcr.yml`。使用 `pull_request`、`fetch-depth: 0`、`persist-credentials: false`、`contents: read` 和 `security-events: write`。
   切勿在 `pull_request_target` 下带着密钥运行不可信的 PR 代码。模板通过 `git merge-base "$BASE_SHA" "$HEAD_SHA"` 确定共同祖先，按 PR 三点语义审查从共同祖先到 head 的变更。退出码为 0–2 且 SARIF 非空时，使用 `github/codeql-action/upload-sarif@v4` 上传。SARIF 将 `still_open` 和 `worsened` 的历史问题列为错误，将未重新命中的 `unverified` 项列为警告。

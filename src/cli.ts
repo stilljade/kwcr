@@ -16,7 +16,7 @@ import { hash, redactPayload } from './security/guard.js';
 import { createProgress, createTrace } from './trace.js';
 import type { Language, ReviewResult } from './types.js';
 import { appVersion, wrapCols, formatThinking, displayText, formatErrorHint, palette, useColor } from './ui.js';
-const common = { help: { type: 'boolean' }, lang: { type: 'string' } } as const;
+const common = { help: { type: 'boolean', short: 'h' }, lang: { type: 'string' } } as const;
 const usage = (lang: Language) => lang === 'en' ? 'Usage: ' : '用法：';
 const checkHelp = (lang: Language) => [
   usage(lang) + 'kwcr check [--repo DIR] [--range BASE..HEAD | --commit SHA [--parent N] | --staged | --working]',
@@ -117,7 +117,7 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     if (value !== undefined && value !== 'en' && value !== 'zh') throw new Error(t('--lang 仅支持 zh 或 en。', 'Invalid --lang. Expected zh or en.'));
   };
   const load = (lang?: string) => loadConfig(undefined, lang ? { ...process.env, KWCR_LANG: lang } : process.env, true);
-  if (!command || command === '--help' || command === '--lang' || command.startsWith('--lang=')) {
+  if (!command || command === '-h' || command === '--help' || command === '--lang' || command.startsWith('--lang=')) {
     const { values } = parseArgs({ args: input, options: common });
     validateLang(values.lang);
     const lang = outputLanguage(input);

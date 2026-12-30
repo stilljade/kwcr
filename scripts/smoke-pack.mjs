@@ -40,7 +40,7 @@ try {
   const bin = join(root, 'node_modules', name, 'bin', 'kwcr.mjs');
   const run = (...args) => execFileSync(process.execPath, [bin, ...args], options);
   const version = run('--version').trim();
-  assert.equal(version, name + ' v' + release);
+  assert.equal(version, `kwcr v${release}`);
   assert.match(run('check', '--help'), /kwcr check/);
   const shim = join('node_modules', '.bin', process.platform === 'win32' ? 'kwcr.cmd' : 'kwcr');
   const invoke = (...args) => {
@@ -49,6 +49,7 @@ try {
       : execFileSync(shim, args, options);
   };
   assert.equal(invoke('--version').trim(), version);
+  assert.equal(invoke('-h'), invoke('--help'));
   assert.match(invoke('check', '--help'), /kwcr check/);
   const result = JSON.parse(invoke('check', '--staged', '--json', '--no-save'));
   assert.equal(result.status, 'COMPLETE');

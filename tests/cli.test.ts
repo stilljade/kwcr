@@ -881,6 +881,13 @@ test('compiled package entry runs with production dependencies and no evaluation
   assert.match(help.stdout, /English: --lang en/);
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /kwcr check/);
+  for (const args of [['-h'], ['-h', '--lang', 'en'], ['--lang', 'en', '-h'], ['check', '-h'], ['eval', '-h']]) {
+    const short = run(...args);
+    const long = run(...args.map(arg => arg === '-h' ? '--help' : arg));
+    assert.equal(short.status, 0, short.stderr);
+    assert.equal(long.status, 0, long.stderr);
+    assert.equal(short.stdout, long.stdout);
+  }
   const evaluation = run('eval', '--dry-run');
   assert.equal(evaluation.status, 3, evaluation.stderr);
   assert.equal(JSON.parse(evaluation.stderr).message, 'Evaluation suites run from a source checkout via: pnpm exec tsx src/cli.ts eval');
