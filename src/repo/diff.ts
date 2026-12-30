@@ -25,11 +25,11 @@ export function classify(path: string, text: string, mode = '', options?: { exis
   const rows = linesOf(text);
   const generated = rows.slice(0, 10).some(line => /@generated|DO NOT EDIT/i.test(line));
   if (isGeneratedPath(path) || (!options?.existingNonGenerated && generated)) return 'skipped_generated';
-  return rows.some(line => line.length > 2000) ? 'skipped_budget' : 'checked';
+  return rows.some(line => line.length > 16_000) ? 'skipped_budget' : 'checked';
 }
 
 export function hot(file: FileDiff): boolean {
-  return file.deleted || /\.sql$/i.test(file.path)
+  return /\.sql$/i.test(file.path)
     || /(^|\/)(migrations\/|k8s\/|Dockerfile|nginx|package\.json$|go\.mod$|requirements[^/]*\.txt$|schema\.prisma$|pyproject\.toml$|\.github\/workflows\/)/i.test(file.path);
 }
 

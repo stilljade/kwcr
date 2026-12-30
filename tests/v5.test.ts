@@ -11,7 +11,7 @@ import { allowsKeyless, configuredModel, loadConfig } from '../src/config.js';
 import { emptyUsage, fetchBalance } from '../src/llm/deepseek.js';
 import { anthropicClient, openaiClient } from '../src/llm/providers.js';
 import { applySuppression, formatDiagnostics, loadBaselineIds, prepareReviewInputs } from '../src/policy.js';
-import { renderDiff } from '../src/repo/diff.js';
+import { hot, renderDiff } from '../src/repo/diff.js';
 import { createSource } from '../src/repo/view.js';
 import { formatArchiveMarkdown, formatReport, SCHEMA_VERSION } from '../src/report.js';
 import { evidenceFor, review, riskTier } from '../src/review/loop.js';
@@ -85,7 +85,7 @@ test('1. sharded review splits 32-file >150KB multi-module diff, injects sibling
 
   const planned = planShards(sizeCheckedDiffs(files).items);
   assert(planned.length >= 2);
-  assert(planned[0].some(f => f.path === 'migrations/001_alter_orders.sql'), 'tier0 SQL file must be in shard 1');
+  assert(planned[0].files.some(f => f.path === 'migrations/001_alter_orders.sql'), 'tier0 SQL file must be in shard 1');
 
   const duplicateDraft: Draft = {
     symbolOrKey: 'firstOrder', severity: 'P2', category: 'logic_null_bounds', attribution: 'introduced',
@@ -99,23 +99,17 @@ test('1. sharded review splits 32-file >150KB multi-module diff, injects sibling
 
   let inFlight = 0, maxInFlight = 0, entered = 0;
   let releaseBarrier!: () => void;
-  let barrierFallback: ReturnType<typeof setTimeout> | undefined;
-  const twoEntryBarrier = new Promise<void>(resolve => {
-    releaseBarrier = () => {
-      if (barrierFallback) clearTimeout(barrierFallback);
-      resolve();
-    };
-  });
+  const twoEntryBarrier = new Promise<void>(resolve => { releaseBarrier = resolve; });
   const siblingHeaders: string[] = [];
   const authTurnByShard = new Map<string, number>();
 
   const model: ModelClient = {
-    async complete(messages) {
+    async complete(messages, _tools, _signal, _output, attempts) {
+      assert(attempts! >= 3 && attempts! <= 5);
       inFlight++;
       maxInFlight = Math.max(maxInFlight, inFlight);
       const order = ++entered;
       if (order === 1) {
-        barrierFallback = setTimeout(releaseBarrier, 2000);
         await twoEntryBarrier;
       } else if (order === 2) {
         releaseBarrier();
@@ -164,7 +158,7 @@ test('1. sharded review splits 32-file >150KB multi-module diff, injects sibling
     },
   };
 
-  const result = await review(source, model, {});
+  const result = await review(source, model, { maxTokens: 1_000_000 });
   assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
   assert.equal(result.exitCode, 1);
   assert(result.shards !== undefined && result.shards >= 2);
@@ -217,7 +211,7 @@ test('1. sharded review splits 32-file >150KB multi-module diff, injects sibling
   let shardCall = 0;
   const partialPropagated = await review(source, {
     async complete() {
-      return ++shardCall === 1 ? reply([], 'stop') : reply([submit()]);
+      return ++shardCall <= 2 ? reply([], 'stop') : reply([submit()]);
     },
   }, { maxSteps: 1 });
   assert.equal(partialPropagated.status, 'PARTIAL');
@@ -429,7 +423,38 @@ test('3. --baseline accepts { ignoreIds } and previous JSON report, flips exitCo
   assert.equal(afterSecretSuppress.suppressedCount, undefined);
 });
 
-test('4. --diagnostics prioritizes changed paths within 12 KiB, strips secrets & BiDi controls, and preserves context ordering', async t => {
+test('CLI --diagnostics reads past 64 KiB through 2 MiB and rejects the next byte', t => {
+  const dir = sandboxDir(t);
+  const repo = initializeFixture({ base: {}, head: { 'app.ts': 'run();\n' } }, dir);
+  const path = join(dir, 'diagnostics.log');
+  const marker = 'app.ts:1: diagnostic at EOF';
+  const mock = `
+    globalThis.fetch = async (_, init) => {
+      const prompt = JSON.parse(init.body).messages[1].content;
+      const args = { findings: [], summary: prompt.includes(${JSON.stringify(marker)}) ? 'found' : 'missing' };
+      const call = { id: 'done', type: 'function', function: { name: 'submit_review', arguments: JSON.stringify(args) } };
+      return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [call] } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20 } });
+    };`;
+  const run = (size: number) => {
+    writeFileSync(path, ('\n' + marker).padStart(size, 'unrelated warning\n'));
+    return spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(mock), bin,
+      'check', '--staged', '--no-save', '--json', '--lang', 'en', '--diagnostics', path], {
+      cwd: repo.root, encoding: 'utf8',
+      env: { ...fixtureEnvironment(dir), KWCR_PROVIDER: 'openai', KWCR_BASE_URL: 'http://localhost/v1' },
+    });
+  };
+  for (const size of [80 * 1024, 2 * 1024 * 1024]) {
+    const accepted = run(size);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.equal(JSON.parse(accepted.stdout).summary, 'found');
+  }
+  const oversized = run(2 * 1024 * 1024 + 1);
+  assert.equal(oversized.status, 3);
+  assert.match(oversized.stderr, /Diagnostics must be a regular file of at most 2097152 bytes/);
+});
+
+test('4. --diagnostics prioritizes changed paths within 32 KiB, strips secrets & BiDi controls, and preserves context ordering', async t => {
   const dir = sandboxDir(t);
   const repo = initializeFixture({
     base: {
@@ -446,7 +471,7 @@ test('4. --diagnostics prioritizes changed paths within 12 KiB, strips secrets &
   const ctxFile = join(dir, 'context.txt');
   const diagFile = join(dir, 'tsc.log');
   writeFileSync(ctxFile, 'Release freeze context: payment gateway v2');
-  const unrelatedNoise = Array.from({ length: 220 }, (_, i) =>
+  const unrelatedNoise = Array.from({ length: 700 }, (_, i) =>
     `packages/legacy/noise_${i}.ts(10,2): error TS6133: unused_${i} is declared but never read (${'pad'.repeat(12)}).`).join('\n');
   const relevantLine = `src/payment.ts(1,39): error TS2345: Type mismatch\u200b\u202e token=${synthetic.secret}`;
   writeFileSync(diagFile, `${unrelatedNoise}\n${relevantLine}\n`);
@@ -464,8 +489,8 @@ test('4. --diagnostics prioritizes changed paths within 12 KiB, strips secrets &
   assert(!/[\u200b\u202e]/.test(ctx));
 
   const diagSection = ctx.slice(ctx.indexOf('Trusted static diagnostics'));
-  assert(Buffer.byteLength(diagSection) <= 12_288);
-  assert(Buffer.byteLength(formatDiagnostics(`${unrelatedNoise}\n${relevantLine}\n`, ['src/payment.ts'])) <= 12_288);
+  assert(Buffer.byteLength(diagSection) > 12_288 && Buffer.byteLength(diagSection) <= 32_768);
+  assert(Buffer.byteLength(formatDiagnostics(`${unrelatedNoise}\n${relevantLine}\n`, ['src/payment.ts'])) <= 32_768);
   // Changed file line appears before unrelated noise lines despite being at the bottom of tsc.log.
   assert(diagSection.indexOf('src/payment.ts') < diagSection.indexOf('packages/legacy/noise_0.ts'));
   assert(ctx.indexOf('Release freeze context') < ctx.indexOf('Repository review rules:'));
@@ -583,7 +608,7 @@ test('5. multi-provider config & clients support OpenAI and Anthropic tool loops
       });
     },
   });
-  const anResult = await review(await createSource(repo.root, { mode: 'staged' }), anClient, { maxSteps: 3 });
+  const anResult = await review(await createSource(repo.root, { mode: 'staged' }), anClient, { maxSteps: 2 });
   assert.equal(anRequests.length, 2);
   assert.equal(anRequests[0].url, 'https://api.anthropic.com/v1/messages');
   assert.equal(anRequests[0].headers['x-api-key'], 'an-secret-key');
@@ -690,14 +715,14 @@ test('6. CLI --sarif emits redacted SARIF 2.1.0, conflicts with --json (exit 3),
   assert.match(errPayload.message, /Cannot combine --json and --sarif/);
 
   // Valid budget flags succeed.
-  const validBudgets = runCli('check', '--staged', '--json', '--no-save', '--max-steps', '5', '--max-tokens', '50000', '--max-duration', '30', '--no-shard');
+  const validBudgets = runCli('check', '--staged', '--json', '--no-save', '--max-steps', '200', '--max-tokens', '9007199254740991', '--max-duration', '86400', '--no-shard');
   assert.equal(validBudgets.status, 1, validBudgets.stderr);
 
   // Out-of-bounds or non-integer budget flags exit with code 3.
   for (const badFlags of [
-    ['--max-steps', '0'], ['--max-steps', '31'], ['--max-steps', 'abc'],
-    ['--max-tokens', '19999'], ['--max-tokens', '1000001'],
-    ['--max-duration', '9'], ['--max-duration', '901'],
+    ['--max-steps', '0'], ['--max-steps', '201'], ['--max-steps', 'abc'],
+    ['--max-tokens', '19999'], ['--max-tokens', '9007199254740992'],
+    ['--max-duration', '9'], ['--max-duration', '86401'],
   ]) {
     const failed = runCli('check', '--staged', '--json', '--no-save', ...badFlags);
     assert.equal(failed.status, 3, `expected exit 3 for ${badFlags.join(' ')}`);
@@ -746,6 +771,88 @@ const sized = (path: string, bytes = 10_000) => ({
   file: { path, status: 'checked' as const, deleted: false, lines: [] }, bytes,
 });
 
+test('vendored code, artifacts and UI resources yield to source, manifests and project configuration', () => {
+  const tail = [
+    'third_party/lib/billing-eap/foo.aar.md5', 'third-party/pyproject.toml', 'vendor/payment/x.go',
+    'nested/vendored/security.ts', 'external/schema.prisma', 'm2repo/build.gradle',
+    ...['md5', 'sha1', 'sha256', 'sha512', 'asc', 'sig', 'pom'].map(ext => `billing/file.${ext}`),
+    'app/src/main/res/layout/foo.xml', 'res/drawable-night/bar.xml', 'res/values-es/dimens.xml',
+    'payment/res/navigation/main.xml', 'icon.svg', 'Images.xcassets/Icon.imageset/Contents.json', 'View.xib', 'Main.storyboard',
+    'app/src/androidTest/Auth.kt', 'tests-app/iosTest/Login.swift', 'integrationTest/job.java', 'web/e2e/page.ts',
+    ...['mipmap', 'anim', 'animator', 'color', 'raw', 'font', 'menu', 'transition', 'interpolator'].map(dir => `res/${dir}/item.xml`),
+  ];
+  for (const path of tail) assert.equal(riskTier(path), 2, path);
+  for (const path of ['app/src/google/AndroidManifest.xml', 'app/src/main/res/xml/network_security_config.xml',
+    'res/xml/file_paths.xml', 'res/raw/config.json', 'Images.xcassets/Info.plist', 'project.pbxproj', 'src/vendor_tools/parser.rs',
+    'app/src/androidTest/AndroidManifest.xml', 'iosTest/Info.plist', 'web/e2e/tsconfig.json']) {
+    assert.equal(riskTier(path), 1, path);
+  }
+  for (const path of ['pom.xml', 'app/build.gradle', 'src/billing/charge.ts', 'res/raw/package.json', 'integrationTest/build.gradle.kts']) assert.equal(riskTier(path), 0, path);
+  assert.equal(hot({ ...sized('src/old.ts').file, deleted: true }), false);
+  assert.equal(hot({ ...sized('migrations/old.sql').file, deleted: true }), true);
+});
+
+test('shards preserve priority across tier boundaries and keep deep source siblings together', () => {
+  const dirs = ['app/src/main/java/com/org/pkg/alpha', 'app/src/google/java/com/org/pkg/beta', 'packages/foo/src/bar', 'packages/foo/src/baz'];
+  const code = ['First', 'Second'].flatMap(name => dirs.map(dir => sized(`${dir}/${name}.ts`, 35_000)));
+  const old = sized('src/old.py'), oldHot = sized('old.sql', 70_000);
+  old.file.deleted = oldHot.file.deleted = true;
+  const activeHot = sized('new.sql', 70_000), tail = sized('docs/info.md');
+  const shards = planShards([tail, old, oldHot, ...code, activeHot]);
+  assert.deepEqual(shards.flatMap(s => s.files), [activeHot.file, oldHot.file, ...dirs.flatMap(dir => code.filter(item => item.file.path.startsWith(dir)).map(item => item.file)), old.file, tail.file]);
+  for (const dir of dirs) assert(shards.some(({ files }) => files.filter(file => file.path.startsWith(dir)).length === 2), dir);
+});
+
+test('code shards cap at 9 files or 70 KB and tail shards at 50 files or 140 KB without mixing tiers', () => {
+  const tiers = ['auth', 'src', 'e2e'];
+  for (const limit of ['bytes', 'files']) {
+    const items = tiers.flatMap((dir, tier) => {
+      const size = tier === 2 ? 140_000 : 70_000;
+      const bytes = limit === 'bytes' ? [size / 2, size / 2, 1] : Array(tier === 2 ? 51 : 10).fill(1);
+      return bytes.map((length, i) => sized(`${dir}/${i}.ts`, length));
+    });
+    const plan = planShards(items);
+    assert.deepEqual(plan.map(s => s.tier), [0, 0, 1, 1, 2, 2]);
+    if (limit === 'bytes') assert.deepEqual(plan.map(s => s.bytes), [70_000, 1, 70_000, 1, 140_000, 1]);
+    assert.deepEqual(plan.flatMap(s => s.files), items.map(i => i.file));
+    for (const { files, tier, bytes } of plan) {
+      assert(files.every(file => riskTier(file.path) === tier));
+      assert(files.length <= (tier === 2 ? 50 : 9));
+      assert(bytes <= (tier === 2 ? 140_000 : 70_000));
+    }
+  }
+});
+
+test('plans beyond 500 shards retain active sources, deletions and resources', () => {
+  const deleted = Array.from({ length: 510 }, (_, i) => sized(`src/old/${i}.kt`, 70_000));
+  for (const item of deleted) item.file.deleted = true;
+  const xml = Array.from({ length: 100 }, (_, i) => sized(`res/layout/view_${i}.xml`));
+  const checksums = Array.from({ length: 10 }, (_, i) => sized(`third_party/${i}.md5`));
+  const active = Array.from({ length: 25 }, (_, i) => sized(`src/core/Module${i}.kt`));
+  const shards = planShards([...deleted, ...xml, ...checksums, ...active]);
+  assert(shards.length > 500);
+  assert.deepEqual(shards.flatMap(s => s.files).slice(0, 25), active.map(item => item.file));
+  assert.deepEqual(shards.flatMap(s => s.files).slice(25, 535), deleted.map(i => i.file));
+  assert.deepEqual(new Set(shards.flatMap(s => s.files).slice(535)), new Set([...xml, ...checksums].map(i => i.file)));
+
+  const mixed = [...Array.from({ length: 7 }, (_, i) => sized(`src/${i}/small.rs`, 25_000)),
+    ...Array.from({ length: 500 }, (_, i) => sized(`src/${i}/large.rs`, 45_000))];
+  const planned = planShards([...deleted, ...mixed]).flatMap(s => s.files).slice(0, mixed.length);
+  assert.deepEqual(new Set(planned), new Set(mixed.map(item => item.file)));
+  const nested = mixed.map(({ file, bytes }) => sized(file.path.replace('.rs', '/mod.rs'), bytes));
+  for (const items of [nested, [...deleted, ...nested]]) {
+    const selected = planShards(items).flatMap(s => s.files).filter(file => !file.deleted);
+    assert.deepEqual(new Set(selected), new Set(nested.map(item => item.file)));
+  }
+});
+
+test('shard packing preserves module grouping past 500 shards', () => {
+  const items = Array.from({ length: 501 }, (_, i) => [sized(`src/${i}/a.go`, 18_000), sized(`src/${i}/b.go`, 18_000)]).flat();
+  const shards = planShards(items);
+  assert.equal(shards.length, 501);
+  assert.deepEqual(shards.flatMap(s => s.files), items.map(item => item.file));
+});
+
 test('V7 puts equally scoped locale siblings in code-free tail shards', () => {
   const pairs = [
     ['App/Resources/en.lproj/Localizable.strings', 'App/Resources/zh-Hans.lproj/Localizable.strings'],
@@ -755,31 +862,31 @@ test('V7 puts equally scoped locale siblings in code-free tail shards', () => {
   const code = ['schema.sql', 'App/Resources/loader.swift'];
   const tail = [...pairs.flat(), 'App/Resources/fixtures.json', 'src/main/res/raw/data.json'];
   const items = [...tail.slice(0, 3), ...code, ...tail.slice(3)].map(path => sized(path, 30_000));
-  const shards = planShards(items).map(shard => shard.map(file => file.path));
-  assert.deepEqual(shards[0], code);
-  assert.deepEqual(shards.slice(1).flat().sort(), tail.sort());
+  const shards = planShards(items).map(shard => shard.files.map(file => file.path));
+  assert.deepEqual(shards.slice(0, 2), code.map(path => [path]));
+  assert.deepEqual(shards.slice(2).flat().sort(), tail.sort());
   for (const pair of pairs) assert(shards.some(shard => pair.every(path => shard.includes(path))));
-  assert.deepEqual(planShards(items.filter(item => riskTier(item.file.path) === 2)).map(shard => shard.map(file => file.path)), shards.slice(1));
-  assert.deepEqual(planShards([items[0]]), [[items[0].file]]);
+  assert.deepEqual(planShards(items.filter(item => riskTier(item.file.path) === 2)).map(shard => shard.files.map(file => file.path)), shards.slice(2));
+  assert.deepEqual(planShards([items[0]]), [{ files: [items[0].file], tier: 2, bytes: 30_000 }]);
   assert.deepEqual(planShards([]), []);
 });
 
-test('V7 shard overflow prioritizes code and keeps remaining tail capacity isolated', () => {
-  const tail = ['res/values/strings.xml', 'res/values-es/strings.xml', 'assets/extra.json'].map(path => sized(path, 45_000));
-  const code = Array.from({ length: 18 }, (_, i) => sized(`src/module-${i}.ts`, 50_000));
+test('V7 large plans prioritize code and retain every tail shard', () => {
+  const tail = ['res/values/strings.xml', 'res/values-es/strings.xml', 'assets/extra.json'].map(path => sized(path, 50_000));
+  const code = Array.from({ length: 500 }, (_, i) => sized(`src/module-${i}.ts`, 50_000));
   const hot = sized('migration.sql', 50_000);
-  const paths = (items: typeof code) => planShards(items).map(shard => shard.map(file => file.path));
-  const withTail = paths([...tail, ...code.slice(0, 16), hot]);
-  assert.equal(withTail.length, 18);
-  assert.deepEqual(withTail.slice(0, 17).flat(), [hot, ...code.slice(0, 16)].map(item => item.file.path));
-  assert.deepEqual(withTail[17], tail.slice(0, 2).map(item => item.file.path));
+  const paths = (items: typeof code) => planShards(items).map(shard => shard.files.map(file => file.path));
+  const withTail = paths([...tail, ...code.slice(0, 498), hot]);
+  assert.equal(withTail.length, 501);
+  assert.deepEqual(withTail.slice(0, 499).flat(), [hot, ...code.slice(0, 498)].map(item => item.file.path));
+  assert.deepEqual(withTail[499], tail.slice(0, 2).map(item => item.file.path));
   const codeOnly = paths([...tail, ...code, hot]);
-  assert.equal(codeOnly.length, 18);
-  assert.deepEqual(codeOnly.flat(), [hot, ...code.slice(0, 17)].map(item => item.file.path));
+  assert.equal(codeOnly.length, 503);
+  assert.deepEqual(codeOnly.flat(), [hot, ...code, ...tail].map(item => item.file.path));
 });
 
 function shardFixture(count: number, highRisk: string[] = []): import('../src/types.js').SourceView {
-  const files = [...Array.from({ length: count }, (_, i) => `docs/entry-${i}.md`), ...highRisk].map(path => ({
+  const files = [...Array.from({ length: count }, (_, i) => `res/layout/entry_${i}.xml`), ...highRisk].map(path => ({
     path, status: 'checked' as const, deleted: false, lines: [{ kind: '+' as const, head: 1, text: 'new line' }],
   }));
   return {
@@ -787,6 +894,36 @@ function shardFixture(count: number, highRisk: string[] = []): import('../src/ty
     read: async () => '', search: async () => { throw new Error('unexpected search'); }, checkFreshness: async () => true,
   };
 }
+
+test('per-shard thinking and step limits respect risk tier and never increase an explicit lower step budget', async () => {
+  const source = shardFixture(17, ['db/schema.sql', 'src/app.ts']);
+  source.read = async () => 'item\n'.repeat(32);
+  for (const maxSteps of [undefined, 3]) {
+    const turns = [0, 0, 0];
+    const result = await review(source, { async complete(messages, _tools, _signal, _output, _attempts, _sent, override) {
+      const { initial } = JSON.parse(messages[1].content!.split(/<UNTRUSTED-[a-f0-9]+>\n/)[1].split('\n')[0]);
+      const path = initial[0].path, tier = riskTier(path);
+      const closing = messages.at(-1)?.content === closeInstruction;
+      assert.equal(_tools.length, tier === 2 ? 1 : 5);
+      assert.deepEqual(override, tier === 2 ? { thinking: false } : undefined);
+      const line = ++turns[tier];
+      return closing
+        ? reply([submit()])
+        : reply([call('read-' + line, 'read_file', { path, side: 'head', startLine: line, endLine: line })]);
+    } }, { maxSteps });
+    assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
+    assert.equal(result.shards, 3);
+    assert.deepEqual(turns, maxSteps === undefined ? [32, 32, 1] : [3, 3, 1]);
+  }
+});
+
+test('merged summaries retain complete shard text past 3000 characters', async () => {
+  const summaries = ['Checks passed. '.repeat(199) + 'OK.', 'LibraryFunction fails on empty input.'];
+  let index = 0;
+  const result = await review(shardFixture(51), { complete: async () => reply([submit([], summaries[index++])]) }, { lang: 'en' });
+  assert.equal(result.shards, 2);
+  assert.equal(result.summary, summaries.join('; '));
+});
 
 test('a sibling trigger must be changed and covered by evidence delivered to the submitting shard', async t => {
   const provider = 'lib/provider.ts', consumer = 'lib/consumer.ts';
@@ -797,12 +934,12 @@ test('a sibling trigger must be changed and covered by evidence delivered to the
   t.after(repo.cleanup);
   const source = await createSource(repo.root, { mode: 'staged' });
   const files = await source.diff();
-  const shards = [provider, consumer].map(path => files.filter(file => file.path === path));
-  assert.deepEqual(shards.map(shard => shard.length), [1, 1]);
+  const shards = [provider, consumer].flatMap(path => planShards(sizeCheckedDiffs(files.filter(file => file.path === path)).items));
+  assert.deepEqual(shards.map(shard => shard.files.length), [1, 1]);
   const triggerAnchor = { path: provider, side: 'head' as const, startLine: 1, endLine: 1, code: head[provider].split('\n')[0] };
   const draft: Draft = {
     triggerAnchor, impactAnchor: { ...triggerAnchor, path: consumer, code: head[consumer].trimEnd() },
-    symbolOrKey: 'first', category: 'logic_null_bounds', severity: 'P1', attribution: 'introduced',
+    symbolOrKey: 'items', category: 'logic_null_bounds', severity: 'P1', attribution: 'introduced',
     title: 'Empty list dereference', change: 'Default list is empty', trigger: 'Read the first item', impact: 'Read fails',
     regression: 'Base supplied a default item', recommendation: 'Check list length', evidenceIds: ['D1', 'R1'],
     guardCheck: { checked: false, evidenceIds: [], note: 'No guard at the call site' },
@@ -823,7 +960,7 @@ test('a sibling trigger must be changed and covered by evidence delivered to the
       draft,
       { ...draft, symbolOrKey: 'unchanged', triggerAnchor: { ...triggerAnchor, startLine: 8, endLine: 8, code: unchangedCode } },
       uncited,
-      { ...draft, symbolOrKey: 'changed-impact', category: 'contract_ref_break', triggerAnchor: draft.impactAnchor,
+      { ...draft, symbolOrKey: 'first', category: 'contract_ref_break', triggerAnchor: draft.impactAnchor,
         impactAnchor: triggerAnchor, evidenceIds: ['D1', 'S1'], guardCheck: { checked: true, evidenceIds: ['R2'], note: 'Inspected the caller' } },
     ])]);
   } }, {}, event => {
@@ -834,42 +971,46 @@ test('a sibling trigger must be changed and covered by evidence delivered to the
   assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
   assert.equal(statuses.get(fingerprintId(uncited)), 'suspected');
   assert.deepEqual(Object.fromEntries(result.findings.map(finding => [finding.symbolOrKey, finding.status])), {
-    first: 'verified', unchanged: 'suspected', 'changed-impact': 'verified',
+    items: 'verified', unchanged: 'suspected', first: 'verified',
   });
-  assert.deepEqual(result.findings.find(finding => finding.symbolOrKey === 'first')?.evidenceIds, ['S2-D1', 'S2-R1']);
+  assert.deepEqual(result.findings.find(finding => finding.symbolOrKey === 'items')?.evidenceIds, ['S2-D1', 'S2-R1']);
 });
 
-test('default sharding outlives the preflight timeout, uses three workers and gives new shards a fresh clock', async t => {
+test('default sharding has no wall-clock cap across two waves of eight workers', async t => {
   const nativeTimeout = AbortSignal.timeout;
-  const preflight = new AbortController();
   const exactDurations: number[] = [];
   const initial = Date.now();
   let now = initial;
   t.mock.method(Date, 'now', () => now);
   t.mock.method(AbortSignal, 'timeout', (ms: number) => {
     exactDurations.push(ms);
-    return exactDurations.length === 1 ? preflight.signal : nativeTimeout(ms);
+    return nativeTimeout(ms);
   });
   let active = 0, peak = 0, calls = 0, release!: () => void;
   const allWorkers = new Promise<void>(resolve => { release = resolve; });
-  const result = await review(shardFixture(55), { async complete(messages, tools, signal) {
+  const source = shardFixture(81);
+  const tail = await source.diff();
+  const core = Array.from({ length: 9 }, (_, i) => Array.from({ length: 6 }, (_, j) =>
+    shardBudgetFile(`src/module-${i}/item-${j}.ts`, j === 0 ? 40_000 : i < 2 ? 6_000 : 3_000))).flat();
+  source.diff = async () => [...core, ...tail];
+  const result = await review(source, { async complete(messages, tools, signal) {
     assert(tools.length > 0);
-    assert(!messages.some(message => message.content === closeInstruction));
+    if (tools.length > 1) assert(!messages.some(message => message.content === closeInstruction));
     calls++;
     peak = Math.max(peak, ++active);
-    if (calls === 3) {
-      now = initial + 180_001;
-      preflight.abort();
+    if (calls === 8) {
+      now = initial + 600_001;
       release();
     }
     await allWorkers;
     assert.equal(signal.aborted, false);
     active--;
     return reply([submit()]);
-  } }, {});
-  assert.deepEqual(exactDurations.filter(ms => ms !== 5000), [180_000, 600_000, 300_000, 300_000, 300_000, 300_000]);
-  assert.equal(peak, 3);
-  assert.equal(calls, 4);
+  } }, { deep: true });
+  assert.deepEqual(exactDurations.filter(ms => ms !== 30_000), []);
+  assert.equal(peak, 8);
+  assert.equal(calls, 11);
+  assert.equal(result.coverage.filter(file => file.status === 'checked').length, 135);
   assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
 });
 
@@ -886,7 +1027,8 @@ test('explicit shard deadline interrupts an in-flight request and cancels stagge
   assert.equal(result.status, 'PARTIAL');
   assert.equal(result.exitCode, 2);
   assert.equal(result.coverage.length, 55);
-  assert.equal(result.coverage.filter(file => file.status === 'skipped_budget').length, 41);
+  assert.equal(result.coverage.filter(file => file.status === 'skipped_budget').length, 55);
+  assert.equal(result.coverage.filter(file => file.status === 'checked').length, 0);
 });
 
 test('an explicit budget above five minutes also sets the shard ceiling', async t => {
@@ -903,12 +1045,12 @@ test('an explicit budget above five minutes also sets the shard ceiling', async 
     deadline.abort();
     return reply([submit()]);
   } }, { maxDurationMs: 420_000 });
-  assert.deepEqual(durations.filter(ms => ms !== 5000), [420_000, 420_000]);
+  assert.deepEqual(durations.filter(ms => ms !== 30_000), [420_000, 420_000]);
   assert.equal(calls, 1);
   assert.equal(result.status, 'PARTIAL');
 });
 
-test('automatic sharding caps the deadline at 20 minutes and prioritizes high-risk files within its 18 shards', async t => {
+test('automatic sharding covers 1,502 files across 31 shards after five minutes', async t => {
   const nativeTimeout = AbortSignal.timeout;
   const initial = Date.now();
   let now = initial;
@@ -921,18 +1063,18 @@ test('automatic sharding caps the deadline at 20 minutes and prioritizes high-ri
   const hot = ['db/upgrade.sql', 'src/auth/session.ts'];
   let calls = 0;
   const result = await review(shardFixture(1_500, hot), { async complete() {
-    if (++calls === 1) now = initial + 1_150_000;
+    if (++calls === 1) now = initial + 350_000;
     return reply([submit()]);
   } }, {});
-  assert.deepEqual(durations.filter(ms => ms !== 5000), [180_000, 1_200_000, 300_000, ...Array(17).fill(50_000)]);
-  assert.equal(result.shards, 18);
-  assert.equal(calls, 18);
-  assert.equal(result.status, 'PARTIAL');
-  assert.equal(result.exitCode, 2);
+  assert.deepEqual(durations.filter(ms => ms !== 30_000), []);
+  assert.equal(result.shards, 31);
+  assert.equal(calls, 31);
+  assert.equal(result.status, 'COMPLETE');
+  assert.equal(result.exitCode, 0);
   for (const path of hot) assert.equal(result.coverage.find(file => file.path === path)?.status, 'checked');
-  assert(result.coverage.filter(file => file.status === 'checked').length <= 324);
-  assert.equal(result.coverage.find(file => file.path === 'docs/entry-1499.md')?.status, 'skipped_budget');
-  assert.match(result.limitations.join('\n'), /18 shards/);
+  assert.equal(result.coverage.filter(file => file.status === 'checked').length, 1_502);
+  assert.equal(result.coverage.find(file => file.path === 'res/layout/entry_1499.xml')?.status, 'checked');
+  assert.deepEqual(result.limitations, []);
 });
 
 test('new high-risk build, workflow and business paths enter tier 0 without promoting localization or tests', () => {
@@ -964,7 +1106,12 @@ test('automatic sharding triggers at 19 files or 100001 rendered bytes, with str
   const source = shardFixture(0);
   for (const [files, shards] of [
     [await shardFixture(18).diff(), undefined],
-    [await shardFixture(19).diff(), 2],
+    [await shardFixture(19).diff(), 1],
+    [await shardFixture(24).diff(), 1],
+    [await shardFixture(25).diff(), 1],
+    [await shardFixture(50).diff(), 1],
+    [await shardFixture(51).diff(), 2],
+    [await shardFixture(0, Array.from({ length: 19 }, (_, i) => `src/${i}.ts`)).diff(), 3],
     [[shardBudgetFile('api/a.ts', 50_000), shardBudgetFile('web/b.ts', 50_000)], undefined],
     [[shardBudgetFile('api/a.ts', 50_001), shardBudgetFile('web/b.ts', 50_000)], 2],
   ] as const) {
@@ -975,11 +1122,11 @@ test('automatic sharding triggers at 19 files or 100001 rendered bytes, with str
 });
 
 test('heavy shards get enough default budget for a second turn and explicit maxTokens wins', async () => {
-  const byCount = Array.from({ length: 12 }, (_, i) => shardBudgetFile(`api/item-${i}.ts`, 20));
+  const byCount = Array.from({ length: 12 }, (_, i) => shardBudgetFile(`tests/item-${i}.ts`, 20));
   const byBytes = [shardBudgetFile('web/large.ts', 50_001)];
-  const light = [shardBudgetFile('pkg/exact.ts', 49_800), ...Array.from({ length: 10 }, (_, i) => shardBudgetFile(`pkg/item-${i}.ts`, 20))];
-  const shards = [byCount, byBytes, light];
-  const files = shards.flat();
+  const light = [shardBudgetFile('pkg/exact.ts', 49_840), ...Array.from({ length: 8 }, (_, i) => shardBudgetFile(`pkg/item-${i}.ts`, 20))];
+  const files = [...byCount, ...byBytes, ...light];
+  const shards = planShards(sizeCheckedDiffs(files).items);
   for (const maxTokens of [undefined, 200_000]) {
     const turns = new Map<string, number>();
     const result = await executeShardedReview(shardFixture(0), {
@@ -989,18 +1136,18 @@ test('heavy shards get enough default budget for a second turn and explicit maxT
         const count = (turns.get(path) ?? 0) + 1;
         turns.set(path, count);
         if (count > 1) {
-          assert.equal(outputBound, 320_000 - 290_000 - 10_000 - deltaEstimate(messages.slice(2)));
+          assert.equal(outputBound, 800_000 - 770_000 - 10_000 - deltaEstimate(messages.slice(2)));
           return reply([submit()]);
         }
         const turn = reply([], 'stop');
-        return { ...turn, usage: { ...turn.usage, promptTokens: 10_000, cacheHitTokens: 0, cacheMissTokens: 10_000, completionTokens: 280_000 } };
+        return { ...turn, usage: { ...turn.usage, promptTokens: 10_000, cacheHitTokens: 0, cacheMissTokens: 10_000, completionTokens: 760_000 } };
       },
     }, { maxTokens }, undefined, undefined, { started: Date.now(), signal: new AbortController().signal, files, shards });
     assert.equal(result.status, 'PARTIAL');
-    assert.equal(result.usage.requests, maxTokens === undefined ? 5 : 3);
-    assert.equal(turns.get('api/item-0.ts'), maxTokens === undefined ? 2 : 1);
+    assert.equal(result.usage.requests, maxTokens === undefined ? 4 : 1);
+    assert.equal(turns.get('tests/item-0.ts'), maxTokens === undefined ? 1 : undefined);
     assert.equal(turns.get('web/large.ts'), maxTokens === undefined ? 2 : 1);
-    assert.equal(turns.get('pkg/exact.ts'), 1);
+    assert.equal(turns.get('pkg/exact.ts'), maxTokens === undefined ? 1 : undefined);
   }
 });
 

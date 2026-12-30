@@ -183,12 +183,12 @@ test('network and 429/5xx retries, Retry-After and aborts are bounded', async ()
   const client = deepseek({ apiKey: fixtureKey, fetchImpl: async (_url, req) => {
     const payload = JSON.parse(String(req?.body));
     assert.equal(payload.reasoning_effort, 'high');
-    if (++requests <= 2) return new Response(null, { status: requests === 1 ? 429 : 503, headers: { 'Retry-After': '0' } });
+    if (++requests <= 4) return new Response(null, { status: requests === 1 ? 429 : 503, headers: { 'Retry-After': '0' } });
     return Response.json(answer());
   } });
   const result = await client.complete([], definitions, signal(), 100);
-  assert.equal(requests, 3);
-  assert.equal(result.usage.requests, 3);
+  assert.equal(requests, 5);
+  assert.equal(result.usage.requests, 5);
   assert.equal(result.usage.estimatedCostCny, null);
   assert.equal(result.usage.estimatedCostUsd, null);
   assert.equal(result.usage.unknownBilling, true);
@@ -281,7 +281,7 @@ for (const factory of [deepseek, openaiClient, anthropicClient]) {
     const config = { apiKey: fixtureKey, baseUrl: 'https://proxy.example.com/v1' };
     let calls = 0;
     const a = factory({ ...config, fetchImpl: async () =>
-      new Response(null, { status: 429, headers: { 'Retry-After': ++calls === 1 ? '0.01' : '60' } }) });
+      new Response(null, { status: 429, headers: { 'Retry-After': ++calls === 1 ? '0.01' : '180' } }) });
     const b = factory({ ...config, fetchImpl: async () => new Response(null, { status: 403 }) });
     // The longer cooldown from the second call must block the first call's short retry.
     const retry = assert.rejects(a.complete([], [], AbortSignal.timeout(150), 100, 2), /retry interrupted/);

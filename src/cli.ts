@@ -3,18 +3,19 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { findPreviousReport, resolveReportRoot, saveReviewReport, validateReportRoot } from './archive.js';
+import { canResume } from './checkpoint.js';
 import { configuredModel, configLanguage, loadConfig } from './config.js';
-import { applySuppression, prepareReviewInputs, resolveReReview } from './policy.js';
+import { applySuppression, formatDiagnostics, MAX_DIAGNOSTICS_BYTES, prepareReviewInputs, readSafeRegularFile, resolveReReview } from './policy.js';
 import { git } from './repo/git.js';
 import { createSource } from './repo/view.js';
 import { review } from './review/loop.js';
 import { interactive, waitNextAction } from './interactive.js';
-import { formatReport, formatStatus, SCHEMA_VERSION } from './report.js';
+import { displayReport, inspectReport, summarizeDiff, formatReport, formatSavedPath, formatStatus, SCHEMA_VERSION } from './report.js';
 import { formatSarif } from './sarif.js';
 import { hash, redactPayload } from './security/guard.js';
 import { createProgress, createTrace } from './trace.js';
-import type { Language } from './types.js';
-import { appVersion, clipCols, displayText, formatErrorHint, palette, useColor } from './ui.js';
+import type { Language, ReviewResult } from './types.js';
+import { appVersion, wrapCols, formatThinking, displayText, formatErrorHint, palette, useColor } from './ui.js';
 const common = { help: { type: 'boolean' }, lang: { type: 'string' } } as const;
 const usage = (lang: Language) => lang === 'en' ? 'Usage: ' : '用法：';
 const checkHelp = (lang: Language) => [
@@ -26,13 +27,15 @@ const checkHelp = (lang: Language) => [
     ['--previous FILE|auto', '复核旧 P0/P1，与 --baseline 互斥', 'Recheck prior P0/P1 findings. Excludes --baseline'],
     ['--diagnostics FILE', '注入可信静态诊断（如 tsc/eslint）', 'Add trusted diagnostics (tsc, eslint)'],
     ['--fail-on p0|p1', '阻断级别（默认 p0）', 'Block at this severity (default: p0)'],
-    ['--max-steps N', '最大审查轮数（1..30）', 'Turn limit (1..30)'],
-    ['--max-tokens N', '最大 Token 预算（20000..1000000）', 'Token limit (20000..1000000)'],
-    ['--max-duration N', '最大耗时秒数（10..900）', 'Time limit in seconds (10..900)'],
+    ['--max-steps N', '探索轮数上限（1..200，另有收尾及最多三轮纠错）', 'Exploration turns (1..200), plus closing and up to three repairs'],
+    ['--max-tokens N', '跨分片总 Token 预算（>=20000）', 'Global token limit across shards (>=20000)'],
+    ['--max-duration N', '最大耗时秒数（10..86400，默认不限时）', 'Time limit in seconds (10..86400, no default limit)'],
+    ['--resume', '复用同一变更已完成的分片，继续审查', 'Resume completed units for the same changes'],
+    ['--deep', '跳过代码快速批筛，直接深审', 'Bypass fast code screening and review active code in depth'],
     ['--no-shard', '禁用大变更自动分片', 'Disable automatic sharding'],
     ['--explain', '向标准错误输出审查时间线', 'Print the review timeline to stderr'],
     ['--trace FILE', '在目标仓库外创建脱敏 JSONL', 'Write redacted JSONL outside the repository'],
-    ['--lang zh|en', '指定输出语言（默认中文，可用 KWCR_LANG 设置）', 'Set output language (KWCR_LANG, default: zh)'],
+    ['--lang zh|en', '指定输出语言（默认中文，可用 KWCR_LANG 设置） / English: --lang en', 'Set output language (KWCR_LANG, default: zh)'],
     ['--json', '输出完整脱敏 JSON', 'Print a redacted JSON report'],
     ['--sarif', '输出脱敏 SARIF 2.1.0 JSON', 'Print redacted SARIF 2.1.0 JSON'],
     ['--out DIR', '指定报告归档目录（默认 ~/.kwcr/reports）', 'Set report directory (default: ~/.kwcr/reports)'],
@@ -51,32 +54,58 @@ function parseIntFlag(raw: string | undefined, flag: string, min: number, max: n
   return value;
 }
 
+async function preview(root: string, arg: string, signal: AbortSignal) {
+  const target = arg.slice(arg.indexOf('=') + 1);
+  const [base, head, extra] = target.split('..');
+  if (arg.startsWith('--range=') && (!base || !head || head.startsWith('.') || extra !== undefined)) throw new Error('Invalid range');
+  const source = await createSource(root, arg.startsWith('--range=') ? { mode: 'range', base, head }
+    : arg.startsWith('--commit=') ? { mode: 'commit', commit: target } : { mode: arg === '--working' ? 'working' : 'staged' }, signal);
+  const prepared = await prepareReviewInputs({ source, signal });
+  return summarizeDiff(await prepared.source.diff(signal));
+}
 async function session(): Promise<number> {
-  let repoDir = process.cwd();
+  let repoDir = process.cwd(), animate = true;
   let action: Awaited<ReturnType<typeof interactive>>;
+  let last: NonNullable<Parameters<typeof interactive>[4]>['last'];
+  const raw = process.env.TERM !== 'dumb' && typeof process.stdin.setRawMode === 'function';
   while (!controller.signal.aborted) {
-    action ??= await interactive(controller.signal, process.stdin, process.stdout, repoDir);
+    action ??= await interactive(controller.signal, process.stdin, process.stdout, repoDir, { preview, last, animate });
+    animate = false;
     if (!action || controller.signal.aborted) break;
     repoDir = action.repoDir;
+    const label = action.label, root = action.repoDir, arg = action.args.at(-1)!;
     currentReview = new AbortController();
     const signal = AbortSignal.any([controller.signal, currentReview.signal]);
+    let show: ((nested: boolean) => ReturnType<typeof inspectReport>) | undefined;
+    const stopInput = (key: Buffer) => { if (key.toString() === '\x1b' || key.includes(3)) currentReview?.abort(); };
+    const wasRaw = process.stdin.isRaw;
     try {
-      const title = clipCols(displayText(`◆ KWCR · ${action.label}`, ''), (process.stdout.columns || 80) - 1);
+      if (raw) { process.stdin.setRawMode(true); process.stdin.on('data', stopInput).resume(); }
+      const title = wrapCols(displayText(`◆ KWCR · ${label}`, ''),Math.max(2,(process.stdout.columns || 80)-1),true).join('\n');
       console.log(`\n${palette(useColor(process.stdout)).brand(title)}\n`);
-      await main(action.args, signal);
+      await main(action.args, signal, label, (result, lang, model, depth, elapsed, notes) => {
+        show = nested => inspectReport(result, label, lang, controller.signal, nested, elapsed,notes);
+        last = { root, arg, label, model, depth, show: async () => { await show!(true); } };
+      });
     } catch (error) {
       printError(error, signal.aborted, action.args);
     } finally {
+      if (raw) { process.stdin.off('data', stopInput).pause(); process.stdin.setRawMode(Boolean(wasRaw)); }
       currentReview = undefined;
     }
-    const next = await waitNextAction(controller.signal);
+    const choice = raw && show ? await show(false) : 'report';
+    const next = choice === 'report' ? await waitNextAction(controller.signal) : choice;
     if (next === 'exit') break;
     if (next === 'menu') action = undefined;
   }
   return 0;
 }
 
-async function main(input: string[], signal: AbortSignal): Promise<number> {
+function forTerminal(text: string, stream: NodeJS.WriteStream = process.stdout) {
+  return stream.isTTY ? text.split('\n').flatMap(line => wrapCols(line,Math.max(2,(stream.columns || 80)-1),true)).join('\n') : text;
+}
+async function main(input: string[], signal: AbortSignal, label?: string,
+  onReport?: (result: ReviewResult, lang: Language, model: string, depth: string, elapsed: number, notes: string[]) => void): Promise<number> {
   const [command, ...args] = input;
   if (command === '-v' || command === '--version') {
     console.log(`kwcr v${appVersion}`);
@@ -92,7 +121,7 @@ async function main(input: string[], signal: AbortSignal): Promise<number> {
     const { values } = parseArgs({ args: input, options: common });
     validateLang(values.lang);
     const lang = outputLanguage(input);
-    console.log(checkHelp(lang) + '\n' + evalHelp(lang));
+    console.log(forTerminal(checkHelp(lang) + '\n' + evalHelp(lang)));
     return 0;
   }
   if (command === 'eval') {
@@ -101,7 +130,7 @@ async function main(input: string[], signal: AbortSignal): Promise<number> {
     } });
     validateLang(values.lang);
     if (values.help) {
-      console.log(evalHelp(outputLanguage(input)));
+      console.log(forTerminal(evalHelp(outputLanguage(input))));
       return 0;
     }
     const suite = values.suite ?? 'dev';
@@ -126,7 +155,7 @@ async function main(input: string[], signal: AbortSignal): Promise<number> {
     parent: { type: 'string' }, staged: { type: 'boolean' }, working: { type: 'boolean' },
     context: { type: 'string' }, config: { type: 'string' }, baseline: { type: 'string' }, diagnostics: { type: 'string' },
     'fail-on': { type: 'string' }, 'max-steps': { type: 'string' }, 'max-tokens': { type: 'string' },
-    'max-duration': { type: 'string' }, 'no-shard': { type: 'boolean' },
+    'max-duration': { type: 'string' }, 'no-shard': { type: 'boolean' }, deep: { type: 'boolean' }, resume: { type: 'boolean' },
     explain: { type: 'boolean' }, trace: { type: 'string' }, json: { type: 'boolean' }, sarif: { type: 'boolean' },
     previous: { type: 'string' }, out: { type: 'string' }, 'no-save': { type: 'boolean' },
   } });
@@ -136,7 +165,7 @@ async function main(input: string[], signal: AbortSignal): Promise<number> {
     throw new Error(t('--commit 需要一个有效的提交引用。', 'Invalid --commit. Specify one commit.'));
   }
   if (values.help) {
-    console.log(checkHelp(outputLanguage(input)));
+    console.log(forTerminal(checkHelp(outputLanguage(input))));
     return 0;
   }
   if ([values.range, commit, values.staged, values.working].filter(value => value !== undefined).length > 1 ||
@@ -150,39 +179,41 @@ async function main(input: string[], signal: AbortSignal): Promise<number> {
   if (values.out !== undefined && values['no-save']) throw conflict('--out', '--no-save');
   const failOn = values['fail-on'];
   if (failOn !== undefined && failOn !== 'p0' && failOn !== 'p1') throw new Error(t('--fail-on 仅支持 p0 或 p1。', 'Invalid --fail-on. Expected p0 or p1.'));
-  const maxSteps = parseIntFlag(values['max-steps'], '--max-steps', 1, 30, t);
-  const maxTokens = parseIntFlag(values['max-tokens'], '--max-tokens', 20_000, 1_000_000, t);
-  const maxDurationSec = parseIntFlag(values['max-duration'], '--max-duration', 10, 900, t);
+  const maxSteps = parseIntFlag(values['max-steps'], '--max-steps', 1, 200, t);
+  const maxTokens = parseIntFlag(values['max-tokens'], '--max-tokens', 20_000, Number.MAX_SAFE_INTEGER, t);
+  const maxDurationSec = parseIntFlag(values['max-duration'], '--max-duration', 10, 86_400, t);
   const parent = parseIntFlag(values.parent, '--parent', 1, Number.MAX_SAFE_INTEGER, t);
   const maxDurationMs = maxDurationSec === undefined ? undefined : maxDurationSec * 1000;
   const range = values.range?.split('..');
   if (range && (range.length !== 2 || range.some(ref => !ref.trim() || ref.startsWith('.')))) throw new Error(t('--range 格式应为 BASE..HEAD。', 'Expected BASE..HEAD'));
   const config = load(values.lang);
   const { lang } = config;
-  const started = Date.now();
-  const repo = values.repo ?? '.';
-  const rawSource = await createSource(repo, range ? { mode: 'range', base: range[0], head: range[1] }
-    : commit ? { mode: 'commit', commit, parent }
-    : { mode: values.working ? 'working' : 'staged' }, signal);
-  const mode = range ? 'range' : commit ? 'commit' : values.working ? 'working' : 'staged';
-  const revParse = async (arg: string) => (await git(repo, ['rev-parse', '--path-format=absolute', arg], signal)).replace(/\r?\n$/, '');
-  const branch = async () => (await git(repo, ['symbolic-ref', '--short', '-q', 'HEAD'], signal, true)).trim()
-    || (await git(repo, ['rev-parse', '--short', '--verify', '--quiet', 'HEAD'], signal, true)).trim() || 'worktree';
-  const [protectedDirs, targetLabel] = await Promise.all([
-    Promise.all(['--show-toplevel', '--absolute-git-dir', '--git-common-dir'].map(revParse)),
-    values.range ?? commit ?? branch(),
-  ]);
-  const reportTarget = resolveReportRoot(values.out);
-  const save = !values['no-save'] && validateReportRoot(reportTarget, protectedDirs) === 'ok';
-  const trace = createTrace({ path: values.trace, explain: values.explain, protectedDirs, secrets: [config.apiKey] });
-  let progress: ReturnType<typeof createProgress> | undefined;
+  const progress = createProgress({ session: label ? { label, model: config.model ?? 'deepseek-flash', effort: formatThinking(config, lang) } : undefined, color: useColor(process.stderr), lang, apiKey: config.apiKey,
+    enabled: !values.json && !values.sarif && !values.explain && Boolean(process.stderr.isTTY) && process.env.TERM !== 'dumb' });
+  let trace: ReturnType<typeof createTrace> | undefined;
   try {
-    const prepared = await prepareReviewInputs({
-      source: rawSource, configPath: values.config, baselinePath: values.baseline,
-      diagnosticsPath: values.diagnostics, contextPath: values.context, cliFailOn: failOn, signal,
-    });
+    const started = Date.now(), repo = values.repo ?? '.';
+    const rawSource = await createSource(repo, range ? { mode: 'range', base: range[0], head: range[1] }
+      : commit ? { mode: 'commit', commit, parent } : { mode: values.working ? 'working' : 'staged' }, signal);
+    const revParse = async (arg: string) => (await git(repo, ['rev-parse', '--path-format=absolute', arg], signal)).replace(/\r?\n$/, '');
+    const branch = async () => (await git(repo, ['symbolic-ref', '--short', '-q', 'HEAD'], signal, true)).trim()
+      || (await git(repo, ['rev-parse', '--short', '--verify', '--quiet', 'HEAD'], signal, true)).trim() || 'worktree';
+    const dirs = Promise.all(['--show-toplevel', '--absolute-git-dir', '--git-common-dir'].map(revParse));
+    const [protectedDirs, targetLabel] = await Promise.all([dirs, values.range ?? commit ?? branch()]);
+    const reportTarget = resolveReportRoot(values.out);
+    const save = !values['no-save'] && validateReportRoot(reportTarget, protectedDirs) === 'ok';
+    trace = createTrace({ path: values.trace, explain: values.explain, protectedDirs, secrets: [config.apiKey] });
+    progress.phase('policy');
+    const prepared = await prepareReviewInputs({ source: rawSource, configPath: values.config, baselinePath: values.baseline,
+      contextPath: values.context, cliFailOn: failOn, signal });
+    const diagnostics = values.diagnostics === undefined ? undefined : formatDiagnostics(
+      readSafeRegularFile(values.diagnostics, MAX_DIAGNOSTICS_BYTES, 'Diagnostics'), (await prepared.source.diff(signal)).map(f => f.path));
+    if (diagnostics) prepared.context = [prepared.context, diagnostics].filter(Boolean).join('\n\n');
+    prepared.source.listPaths = rawSource.listPaths?.bind(rawSource);
+    prepared.source.searchBatch = rawSource.searchBatch?.bind(rawSource);
     const meta = { ...rawSource.meta!, repoHash: hash(realpathSync.native(protectedDirs[0])).slice(0, 16), policyHash: prepared.policyHash };
     let previous = values.previous, historySource = prepared.source;
+    if (previous !== undefined) progress.phase('history');
     if (previous === 'auto') {
       previous = undefined;
       const inspect = prepared.source.inspectDelta;
@@ -199,42 +230,58 @@ async function main(input: string[], signal: AbortSignal): Promise<number> {
       }
     }
     const reReview = values.previous === undefined ? undefined : await resolveReReview(previous, meta, historySource, signal);
-    progress = createProgress({
-      enabled: !values.json && !values.sarif && !values.explain && Boolean(process.stderr.isTTY) && process.env.TERM !== 'dumb',
-      color: useColor(process.stderr), lang,
-    });
+    progress.phase('analyze');
     const rawResult = await review(prepared.source, configuredModel(config), {
-      lang, reReview, failOn: prepared.failOn, context: prepared.context, maxSteps, maxTokens, maxDurationMs,
-      ...(values['no-shard'] ? { shard: false } : {}),
-    }, event => { trace.emit(event); progress?.update(event); }, signal);
+      deep: values.deep, resume: values.resume, diagnostics,
+      ...((!values['no-save'] || values.resume || process.env.KWCR_CHECKPOINT_DIR?.trim()) && {
+        checkpoint: { repoHash: meta.repoHash, policyHash: meta.policyHash, protectedDirs, secrets: [config.apiKey, ...envSecrets()],
+          model: JSON.stringify([config.provider ?? 'deepseek', config.model ?? 'deepseek-flash', config.baseUrl, config.thinking, config.effort]) },
+      }),
+      lang, reReview, failOn: prepared.failOn, context: prepared.context, maxSteps, maxTokens, maxDurationMs, ...(values['no-shard'] ? { shard: false } : {}),
+    }, event => {
+      trace?.emit(event);
+      progress.update(event);
+      if (!process.stderr.isTTY && !values.json && !values.sarif && !values.explain && event.stage === 'shard') {
+        const { completed, total, status, verifiedFindings } = event.detail as {
+          completed: number; total: number; status: string; verifiedFindings: { severity: string; title: string; path: string; line: number }[];
+        };
+        console.error(t('分片', 'Shard') + ' ' + completed + '/' + total + ' ' + status);
+        for (const f of verifiedFindings) console.error(displayText(`[${f.severity}] ${f.title} · ${f.path}:${f.line}`, config.apiKey));
+      }
+    }, signal);
+    progress.stop();
     const result = applySuppression(rawResult, prepared.ignoreIds, prepared.failOn);
     result.meta = meta;
-    progress.stop();
     const elapsedMs = Date.now() - started;
     if (values.sarif && result.status === 'FAILED') {
       const message = redactPayload(result.limitations, [config.apiKey, ...envSecrets()], true).join('\n');
       console.error([formatStatus(result.status, result.exitCode, lang), message, formatErrorHint(message, lang)].filter(Boolean).join('\n'));
     }
-    console.log(values.sarif
-      ? formatSarif(result, config.apiKey)
+    console.log(values.sarif ? formatSarif(result, config.apiKey)
       : formatReport(result, elapsedMs, values.json ?? false, config.apiKey, useColor(process.stdout), process.stdout.columns || 80, lang));
+    const notes: string[] = [];
     if (save) {
-      const saved = saveReviewReport({ ...reportTarget, repoRoot: protectedDirs[0], targetLabel, mode,
+      const saved = saveReviewReport({ ...reportTarget, repoRoot: protectedDirs[0], targetLabel, mode: meta.mode,
         model: config.model ?? 'deepseek-flash', result, elapsedMs, apiKey: config.apiKey, protectedDirs, lang });
       if ('skipped' in saved) {
-        if (saved.warning) console.error(displayText(saved.warning, config.apiKey));
+        if (saved.warning) { notes.push(displayText(saved.warning,config.apiKey)); console.error(notes.at(-1)); }
       } else if (!values.json && !values.sarif) {
         const subpath = relative(homedir(), join(reportTarget.root, basename(dirname(saved.dir)), basename(saved.dir)));
         const path = isAbsolute(subpath) || subpath === '..' || subpath.startsWith('..' + sep) ? saved.dir : '~/' + subpath;
-        const savedLabel = lang === 'en' ? 'Report saved' : '报告已保存';
-        console.log(palette(useColor(process.stdout)).muted(displayText(`${savedLabel}  ${path}`, config.apiKey)));
+        notes.push(formatSavedPath(join(path,'report.md'),config.apiKey,lang,false,80));
+        console.log(formatSavedPath(path, config.apiKey, lang, useColor(process.stdout), process.stdout.columns || 80));
       }
     }
+    if (canResume(rawResult) && !values.json && !values.sarif) {
+      const replay = args.filter((arg, i) => arg !== '--resume' && arg !== '--trace' && !arg.startsWith('--trace=') && args[i - 1] !== '--trace');
+      const quoted = replay.map(arg => /^[a-zA-Z0-9./_:@=-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'");
+      const command = ['kwcr', 'check', ...quoted, '--resume'].join(' ');
+      notes.push(t('继续审查请运行 ', 'Resume with ') + redactPayload(command, [config.apiKey, ...envSecrets()], true).replace(/[\n\r]/g, ' '));
+      console.log(notes.at(-1));
+    }
+    onReport?.(displayReport(result, config.apiKey, lang), lang, config.model ?? 'deepseek-flash', config.thinking === false ? 'off' : config.effort ?? 'high',elapsedMs,notes);
     return result.exitCode;
-  } finally {
-    progress?.stop();
-    trace.close();
-  }
+  } finally { progress.stop(); trace?.close(); }
 }
 
 function outputLanguage(args: string[], fallback: Language = 'zh'): Language {
@@ -261,7 +308,7 @@ function printError(error: unknown, aborted: boolean, args: string[]): number {
   const clean = redactPayload(payload, envSecrets(), true);
   if (args[0] === 'eval' || args.includes('--json')) console.error(JSON.stringify(clean));
   else {
-    console.error([formatStatus(status, exitCode, lang), clean.message, formatErrorHint(clean.message, lang)].filter(Boolean).join('\n'));
+    console.error(forTerminal([formatStatus(status, exitCode, lang), clean.message, formatErrorHint(clean.message, lang)].filter(Boolean).join('\n'), process.stderr));
   }
   return exitCode;
 }

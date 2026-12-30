@@ -1,13 +1,15 @@
-import type { CanonicalMessage, FileCoverage, FileDiff, Finding, ModelClient, ReviewEvent, ReviewFn, ReviewOptions, ReviewResult, SourceView } from '../types.js';
+import type { CanonicalMessage, FileCoverage, FileDiff, Finding, ModelClient, ModelOverride, ReviewEvent, ReviewFn, ReviewOptions, ReviewResult, SourceView } from '../types.js';
 import { hasCoverageGap } from '../types.js';
 import { emptyUsage } from '../llm/deepseek.js';
 import { ModelError } from '../llm/errors.js';
-import { collectSymbolHints } from '../repo/symbols.js';
+import { collectSiblingOutline, collectSymbolHints, optionalDiff, riskTier } from '../repo/symbols.js';
+export { riskTier };
 import { renderDiff } from '../repo/diff.js';
 import { redactPayload, redactText, sanitizeOutbound } from '../security/guard.js';
-import { closeInstruction, fence, fingerprint, systemPrompt } from './prompt.js';
-import { executeShardedReview, exceedsShardThreshold, planShards, sizeCheckedDiffs } from './shard.js';
-import { definitions as standardDefinitions, diffEvidence, prepare, toolError, type Ledger, type Submission } from './tools.js';
+import { changesSharedState } from './triage.js';
+import { closeInstruction, fence, fingerprint, sharedStateCheck, systemPrompt } from './prompt.js';
+import { executeShardedReview, exceedsShardThreshold, sizeCheckedDiffs } from './shard.js';
+import { covers, definitions as standardDefinitions, diffEvidence, prepare, toolError, type Ledger, type Submission } from './tools.js';
 import { deduplicate, localFindings, verify } from './verify.js';
 import { chargedTokens, deltaEstimate, inputEstimate, requestTurn, validCacheSplit } from './protocol.js';
 import { finishReReview, headLookup, inspectPriorSecrets, priorCoordinates, redactReview, reReviewDefinitions, reReviewSubmitSchema, reReviewUserNote, selectFocusFiles, type ResolutionDraft } from './rereview.js';
@@ -18,6 +20,25 @@ function canonical(value: unknown): unknown {
     return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)]));
   }
   return value;
+}
+
+export function conditionalExits(file: FileDiff) {
+  const lines: number[] = [];
+  const branch = /^\s*(?:}\s*)?(?:else\s+)?(?:if|unless|guard|when)\b/;
+  const exit = /\b(?:return|throw|break|continue|raise)\b/;
+  let previous: FileDiff['lines'][number] | undefined;
+  for (const row of file.lines) {
+    if (!row.head || row.kind === '-') continue;
+    const same = row.kind === '+' && branch.test(row.text) && exit.test(row.text);
+    const adjacent = previous?.head && previous.head + 1 === row.head && (previous.kind === '+' || row.kind === '+')
+      && branch.test(previous.text) && !exit.test(previous.text) && /^\s*(?:return|throw|break|continue|raise)\b/.test(row.text);
+    if (same || adjacent) {
+      lines.push(row.head);
+      if (lines.length === 50) break;
+    }
+    previous = row;
+  }
+  return lines.length ? lines : undefined;
 }
 
 function mergeSpan(spans: readonly [number, number][], start: number, end: number): [number, number][] {
@@ -34,65 +55,66 @@ function mergeSpan(spans: readonly [number, number][], start: number, end: numbe
 const evidenceByResult = new WeakMap<ReviewResult, Ledger>();
 export const evidenceFor = (result: ReviewResult): Ledger => new Map(evidenceByResult.get(result));
 export const registerEvidence = (result: ReviewResult, ledger: Ledger): void => { evidenceByResult.set(result, ledger); };
-const tier0 = /\.sql$|(?:^|\/)(?:migrations?|schema|k8s)\/|Dockerfile|nginx|(?:^|\/)(?:auth|authn|authz)(?:\/|[._-])|\.(?:ya?ml|tf)$|package\.json$|pom\.xml$|go\.mod$|Cargo\.toml$|build\.gradle/i;
-const tier0Business = /(?:^|\/)(?:middleware|security|permissions?|rbac|acl|payment|billing|ledger|wallet)(?:\/|[._-])/i;
-const tier0Config = /schema\.prisma$|(?:^|\/)\.github\/workflows\/|(?:^|\/)(?:pyproject\.toml|requirements[^/]*\.txt|Gemfile|composer\.json)$|\.csproj$/i;
-const tier2 = /(?:^|\/)(?:docs?|__tests__|tests?|spec|examples?|fixtures?)\/|\.(?:md|txt|rst)$|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
-const localization = /\.(?:strings|stringsdict|xcstrings|arb|po|pot|xlf|xliff)$|(?:^|\/)strings\.xml$/i;
 const englishOutput = 'Output language override: write summary, title, change, trigger, impact, regression, guardCheck.note, recommendation, '
   + 'and any re-review resolution notes in concise English while preserving exact code identifiers, symbols, and paths.\n';
 const englishSystemPrompt = systemPrompt.replace(
   'and recommendation in concise Simplified Chinese',
   'guardCheck.note, recommendation, and any re-review resolution notes in concise English',
 );
-const resourceJson = /(?:^|\/)(?:locales?|i18n|l10n|langs?|translations?|assets|resources|res\/raw|static|public)\/.*\.json$/i;
-const protectedTier = /(?:^|\/)(?:package|tsconfig[^/]*|(?:[^/]+\.)?(?:config|schema))\.json$|\.(?:pbxproj|plist)$/i;
-export function riskTier(path: string): 0 | 1 | 2 {
-  if (tier0Config.test(path)) return 0;
-  if (!protectedTier.test(path) && (tier2.test(path) || localization.test(path) || resourceJson.test(path))) return 2;
-  return tier0.test(path) || tier0Business.test(path) ? 0 : 1;
-}
-
 export type Focus = { all: FileDiff[]; carried: string[]; hints: Awaited<ReturnType<typeof collectSymbolHints>> };
 type InternalOptions = {
   focus?: Focus; capture?: (drafts: ResolutionDraft[], delivered: Ledger) => void;
   skipLocal?: boolean; precomputedFiles?: FileDiff[]; allDiffFiles?: FileDiff[]; precomputedFingerprintPaths?: string[];
-  started?: number; sharedSignal?: AbortSignal; siblingPaths?: string[];
+  singleShotNoTools?: boolean; forceReview?: boolean; shardLimit?: number; sharedBudget?: boolean; onSpent?: (tokens: number) => void;
+  danglingRefs?: { symbol: string; path: string; line: number }[];
+  suspects?: { path: string; reason: string }[];
+  started?: number; sharedSignal?: AbortSignal; siblingPaths?: string[]; modelOverride?: ModelOverride;
 };
+
+export function reviewBudget({ maxSteps = 32, maxTokens = 600_000, maxDurationMs }: ReviewOptions) {
+  const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
+  const valid = positive(maxSteps) && positive(maxTokens)
+    && (maxDurationMs === undefined || (positive(maxDurationMs) && maxDurationMs <= 2 ** 31 - 1));
+  return { maxSteps, maxTokens, maxDurationMs, valid };
+}
+
+export function reviewSignal(external: AbortSignal | undefined, maxDurationMs?: number): AbortSignal {
+  if (maxDurationMs === undefined) return external ?? new AbortController().signal;
+  const timeout = AbortSignal.timeout(maxDurationMs);
+  return external ? AbortSignal.any([external, timeout]) : timeout;
+}
 
 export const review: ReviewFn = async (source, model, options, emit, external) => {
   if (options.shard === false && options.reReview?.strategy !== 'incremental') return runSingleReview(source, model, options, emit, external);
-  const { maxSteps = 12, maxTokens = 200_000, maxDurationMs = 180_000 } = options;
-  if (![maxSteps, maxTokens, maxDurationMs].every(n => Number.isSafeInteger(n) && n > 0) || maxDurationMs > 2 ** 31 - 1) {
-    return runSingleReview(source, model, options, emit, external);
-  }
+  const { maxDurationMs, valid } = reviewBudget(options);
+  if (!valid) return runSingleReview(source, model, options, emit, external);
   const started = Date.now();
-  const timeout = AbortSignal.timeout(Math.max(1, maxDurationMs));
-  const signal = external ? AbortSignal.any([external, timeout]) : timeout;
+  const signal = reviewSignal(external, maxDurationMs);
   let files: FileDiff[];
   try {
     signal.throwIfAborted();
     files = await source.diff(signal);
   } catch {
-    return runSingleReview(source, model, options, emit, external, { started });
+    return runSingleReview(source, model, options, emit, external, { started, sharedSignal: signal });
   }
   let { items, totalBytes } = sizeCheckedDiffs(files);
   let focus: Focus | undefined;
   const prior = options.reReview;
   if (prior?.strategy === 'incremental' && prior.deltaPaths && prior.unchangedPaths && exceedsShardThreshold(items.length, totalBytes)) {
-    const related = new Set<string>();
+    const related = new Set<string>(), delta = new Set(prior.deltaPaths);
     try {
-      const hints = await collectSymbolHints(files, source, signal, { related, delta: new Set(prior.deltaPaths) });
+      const outlines = await collectSiblingOutline(files.filter(f => delta.has(f.path)), source, signal);
+      const hints = await collectSymbolHints(files, source, signal, { related, delta }, outlines);
       const selection = selectFocusFiles(files, prior, [...hints, { references: [...related].map(path => ({ path })) }], { items, totalBytes });
       focus = { all: files, carried: selection.carriedOverPaths, hints };
       files = selection.focusFiles;
       if (focus.carried.length) ({ items, totalBytes } = sizeCheckedDiffs(files));
-    } catch { return runSingleReview(source, model, options, emit, external, { started, sharedSignal: signal }); }
+    } catch { return runSingleReview(source, model, options, emit, external, { started, sharedSignal: signal, precomputedFiles: files }); }
   }
-  const shouldShard = options.shard === true || exceedsShardThreshold(items.length, totalBytes);
-  if (shouldShard && options.shard !== false) {
-    const shards = planShards(items);
-    if (shards.length > 1) return executeShardedReview(source, model, options, emit, external, { started, signal, files, shards, focus });
+  const initialBytes = !options.deep && items.some(i => riskTier(i.file.path) < 2)
+    ? items.reduce((sum, i) => sum + (optionalDiff(i.file.path, i.bytes) ? 0 : i.bytes), 0) : totalBytes;
+  if (options.shard === true || (options.shard !== false && exceedsShardThreshold(items.length, initialBytes))) {
+    return executeShardedReview(source, model, options, emit, external, { started, signal, files, focus });
   }
   return runSingleReview(source, model, options, emit, external, { focus, precomputedFiles: files, started, sharedSignal: signal });
 };
@@ -102,271 +124,293 @@ export async function runSingleReview(
   emit?: (event: ReviewEvent) => void, external?: AbortSignal, internal?: InternalOptions,
 ): Promise<ReviewResult> {
   const started = internal?.started ?? Date.now();
-  const { maxSteps = 12, maxTokens = 200_000, maxDurationMs = 180_000, failOn = 'p0', context } = options;
-  const maxOutput = Math.min(32_768, Math.max(8_192, Math.floor(maxTokens * 0.25)));
-  const closingOutput = Math.min(16_384, Math.max(4_096, Math.floor(maxTokens * 0.15)));
-  const usage = emptyUsage();
-  const ledger: Ledger = new Map();
-  const delivered: Ledger = new Map();
-  const pendingEvidence = new Set<string>();
-  const limitations = [...source.limitations];
-  const findings: Finding[] = [];
-  let coverage: FileCoverage[] = [];
-  let summary = '';
-  let status: ReviewResult['status'] = 'PARTIAL';
-  const event = (value: Parameters<NonNullable<typeof emit>>[0]) => emit?.(redactPayload(value, [], true));
-
-  const history = options.reReview;
+  const { maxSteps, maxTokens, maxDurationMs, valid } = reviewBudget({ ...options, maxTokens: internal?.shardLimit ?? options.maxTokens });
+  const { failOn = 'p0', context, reReview: history } = options;
   const prior = history?.priorFindings.length ? history : undefined;
-  const definitions = prior ? reReviewDefinitions : standardDefinitions;
-  const focus = internal?.focus;
-  const localLedger: Ledger = options.reReview ? new Map() : ledger;
-  let snapshot: FileDiff[] | undefined;
-  let fpPaths: string[] | undefined;
-  let submission: (Submission & { resolutions?: ResolutionDraft[] }) | undefined;
-  const pending = new Set<string>();
-  let signal = external, spent = 0;
-  try {
-    if (![maxSteps, maxTokens, maxDurationMs].every(n => Number.isSafeInteger(n) && n > 0) || maxDurationMs > 2 ** 31 - 1) {
-      throw new Error('Invalid review budget');
-    }
-    const timeout = internal?.sharedSignal ? undefined : AbortSignal.timeout(Math.max(1, maxDurationMs - (Date.now() - started)));
-    signal = internal?.sharedSignal ?? (external ? AbortSignal.any([external, timeout!]) : timeout!);
+  const focus = internal?.focus, light = internal?.singleShotNoTools === true;
+  const tools = prior ? reReviewDefinitions : standardDefinitions;
+  const submitOnly = tools.filter(t => t.function.name === 'submit_review');
+  const forcedModel: ModelOverride = light ? { thinking: false } : { ...internal?.modelOverride, thinking: false };
+  const closingOutput = 16_384;
+  const maxOutput = Math.min(65_536, Math.max(closingOutput, Math.floor(maxTokens * 0.25)));
+  const reserveOutput = Math.min(16_384, Math.max(closingOutput, Math.floor(maxTokens * 0.15)));
+  const signal = internal?.sharedSignal ?? reviewSignal(external, valid ? maxDurationMs : undefined);
+  const checkBudget = () => {
     signal.throwIfAborted();
+    if (maxDurationMs !== undefined && Date.now() - started >= maxDurationMs) throw new DOMException('Review deadline reached', 'TimeoutError');
+  };
+  const event = (value: ReviewEvent) => emit?.(redactPayload(value, [], true));
+  const usage = emptyUsage(), limitations = [...source.limitations];
+  const ledger: Ledger = new Map(), delivered: Ledger = new Map(), localLedger: Ledger = new Map();
+  const findings: Finding[] = [], pending = new Set<string>();
+  const answer: { submission?: Submission & { resolutions?: ResolutionDraft[] } } = {};
+  let status: ReviewResult['status'] = 'PARTIAL', spent = 0;
+  let coverage: FileCoverage[] = [], snapshot: FileDiff[] | undefined, fpPaths: string[] | undefined;
+  const previews = new Map<string, Promise<string>>();
+  const preview: SourceView = !prior || internal?.capture ? source : { ...source, read(path, side, sig) {
+    if (!previews.has(path)) previews.set(path, source.read(path, side, sig));
+    return previews.get(path)!;
+  } };
+  try {
+    if (!valid) throw new Error('Invalid review budget');
+    if (!internal?.precomputedFiles) checkBudget();
     const files = internal?.precomputedFiles ?? await source.diff(signal);
+    coverage = files.map(({ path, status }) => ({ path, status }));
     snapshot = focus?.all ?? files;
-    if (!internal?.skipLocal) {
-      findings.push(...localFindings(snapshot, localLedger));
-      // Local scans may see more than the model receives in a paged diff.
-      if (localLedger !== ledger) for (const f of findings) f.evidenceIds = f.evidenceIds.map(id => 'L-' + id);
-    }
+    checkBudget();
+    if (!internal?.skipLocal) findings.push(...localFindings(snapshot, localLedger));
     limitations.splice(0, limitations.length, ...source.limitations);
     fpPaths = internal?.precomputedFingerprintPaths ?? await source.listFingerprintPaths(signal);
     const repo = fingerprint(fpPaths);
     event({ stage: 'fingerprint', detail: repo });
-    let bytes = Math.min(200_000, Math.floor(maxTokens));
-    const initial = [];
-    for (const file of files.filter(item => item.status === 'checked').sort((a, b) => riskTier(a.path) - riskTier(b.path))) {
-      const diff = redactText(renderDiff(file));
-      const size = Buffer.byteLength(diff);
-      if (size > bytes) {
-        pending.add(file.path);
-        continue;
+    const checked = files.filter(f => f.status === 'checked').sort((a, b) => riskTier(a.path) - riskTier(b.path));
+    const core = checked.filter(f => riskTier(f.path) < 2), initial = [], deferred = [];
+    let bytes = Math.min(400_000, maxTokens);
+    for (const file of checked) {
+      const diff = redactText(renderDiff(file)), size = Buffer.byteLength(diff);
+      if (!options.deep && !light && !internal?.forceReview && core.length && optionalDiff(file.path, size)) {
+        deferred.push({ path: file.path, lines: file.lines.length });
+      } else if (size > bytes) pending.add(file.path);
+      else {
+        bytes -= size;
+        initial.push({ path: file.path, oldPath: file.oldPath, deleted: file.deleted, fragment: file.fragment,
+          evidenceId: diffEvidence(ledger, file), diff, conditionalExits: light ? undefined : conditionalExits(file) });
       }
-      bytes -= size;
-      const evidenceId = diffEvidence(ledger, file);
-      pendingEvidence.add(evidenceId);
-      initial.push({ path: file.path, oldPath: file.oldPath, deleted: file.deleted, evidenceId, diff });
     }
-    coverage = files.map(({ path, status }) => ({ path, status }));
-    const symbolHints = focus?.hints ?? await collectSymbolHints(files, source, signal);
-    event({ stage: 'diff', detail: { symbolHints: symbolHints.length, files: coverage, pending: [...pending], localFindings: findings.length } });
+    const siblingOutline = light ? [] : await collectSiblingOutline(core, preview, signal);
+    const symbolHints = light ? [] : focus?.hints ?? await collectSymbolHints(core, source, signal, undefined, siblingOutline);
+    event({ stage: 'diff', detail: { symbolHints: symbolHints.length, files: coverage, pending: [...pending], deferred, localFindings: findings.length } });
     const messages: CanonicalMessage[] = [
       { role: 'system', content: options.lang === 'en' ? englishSystemPrompt : systemPrompt },
       { role: 'user', content: (options.lang === 'en' ? englishOutput : '') + `Repository signals: ${repo}\n`
-        + (internal?.siblingPaths ? 'Other changed files in sibling shards are listed below (up to 80). Use read_file/search_code if needed.\n' : '')
+        + (light ? 'Review only the supplied diff. No exploration tools are available.\n'
+          : internal?.siblingPaths ? 'Other changed files in sibling shards are listed below (up to 200). Use read_file/search_code if needed.\n' : '')
+        + (deferred.length ? 'Large low-risk files in deferred were scanned for credentials locally. Use get_diff if needed.\n' : '')
+        + (!light && core.some(changesSharedState) ? sharedStateCheck : '')
+        + (initial.some(f => f.conditionalExits) ? 'Check conditionalExits (sampled head lines). Identify the operation each exit skips. Does the condition outlive the reason to skip? '
+          + 'Compare first use, repeated calls and re-entry with retained state. Distinguish availability from actual consumption. Check who performs the skipped work and cite code.\n' : '')
         + (context ? `Trusted background (verify against source):\n${context}\n` : '')
         + (prior ? reReviewUserNote(prior, options.lang) : '')
-        + fence({ symbolHints, files: coverage, initial, pending: [...pending], siblingPaths: internal?.siblingPaths,
-          ...((prior || history?.strategy === 'incremental') && redactPayload({
-            priorFindings: prior?.priorFindings.map(priorCoordinates), deltaPaths: history?.deltaPaths?.map(sanitizeOutbound),
-          })) }) },
+        + fence(redactPayload({ symbolHints, files: coverage, initial, pending: [...pending], deferred, siblingOutline, danglingRefs: internal?.danglingRefs,
+          suspects: internal?.suspects, siblingPaths: internal?.siblingPaths, priorFindings: prior?.priorFindings.map(priorCoordinates), deltaPaths: history?.deltaPaths?.map(sanitizeOutbound) })) },
     ];
-    const initialMessageCount = messages.length;
     const seenIds = new Set<string>(), signatures = new Set<string>();
-    let closing = false, lengthRetried = false, extraClosingTurn = false, submitRetried = false;
-    const closeAtMs = Math.max(maxDurationMs * 0.6, Math.min(maxDurationMs * 0.8, maxDurationMs - 50_000));
-    let billedPrefix = 0, cacheRatio = 0, sentMessages = 0;
-    const estimateInput = (target: readonly CanonicalMessage[]): [raw: number, bound: number] => {
-      if (billedPrefix > 0 && target.length >= sentMessages) {
-        const delta = deltaEstimate(target.slice(sentMessages));
-        const discount = Math.floor(billedPrefix * cacheRatio * 0.9);
-        return [billedPrefix + delta, billedPrefix - discount + delta];
+    for (const { path } of deferred) pending.add(path);
+    const closeAtMs = maxDurationMs === undefined ? Infinity
+      : Math.max(maxDurationMs * 0.7, Math.min(maxDurationMs * 0.85, maxDurationMs - 45_000));
+    let billedPrefix = 0, cacheRatio = 0, sentMessages = 0, step = 0;
+    const estimateInput = (target: readonly CanonicalMessage[], forced: boolean) => {
+      if (billedPrefix && target.length >= sentMessages) {
+        const raw = billedPrefix + deltaEstimate(target.slice(sentMessages));
+        return { raw, bound: raw - Math.floor(billedPrefix * cacheRatio * 0.9) };
       }
-      const raw = inputEstimate(target, definitions);
-      return [raw, raw];
+      const raw = inputEstimate(target, forced ? submitOnly : tools);
+      return { raw, bound: raw };
     };
-    const newlyCovered = new Set<string>();
-    const deliveredSpans = new Map<string, [number, number][]>();
-    const stagedSpans: { path: string; start: number; end: number; total: number }[] = [];
-    const commitSpans = () => {
-      for (const { path, start, end, total } of stagedSpans) {
-        const next = mergeSpan(deliveredSpans.get(path) ?? [], start, end);
-        deliveredSpans.set(path, next);
-        if (total === 0 || (next.length === 1 && next[0][0] === 0 && next[0][1] >= total)) pending.delete(path);
+
+    const stagedIds = new Set(ledger.keys());
+    const spans = new Map<string, [number, number][]>();
+    const pages: { path: string; start: number; end: number; total: number }[] = [];
+    const stageDelivery = () => {
+      for (const id of stagedIds) delivered.set(id, ledger.get(id)!);
+      for (const { path, start, end, total } of pages) {
+        const next = mergeSpan(spans.get(path) ?? [], start, end);
+        spans.set(path, next);
+        if (!total || (next.length === 1 && !next[0][0] && next[0][1] >= total)) pending.delete(path);
       }
-      stagedSpans.length = 0;
-      for (const path of newlyCovered) pending.delete(path);
-      newlyCovered.clear();
+      stagedIds.clear();
+      pages.length = 0;
     };
-    const closingInstruction = () => lengthRetried
-      ? closeInstruction + ' Keep reasoning brief so there is room for the complete submit_review JSON.'
-      : closeInstruction;
-    const close = () => {
-      if (!closing) messages.push({ role: 'user', content: closingInstruction() });
-      closing = true;
-    };
-    const available = files.some(file => !hasCoverageGap(file)) || !!prior?.priorFindings.some(p => p.category !== 'secret_leak');
-    for (let step = 0; available && step < maxSteps + Number(extraClosingTurn) && !submission; step++) {
-      signal.throwIfAborted();
-      // Calibrate prefix against last billed promptTokens; only discount when KV cache split is active.
-      let [rawInput, inputBound] = estimateInput(messages);
+    let repeated = 0;
+    let instruction = closeInstruction, lastSubmitError = '';
+    type Next = 'explore' | 'close' | 'force' | 'repair' | 'stop';
+    const turnOnce = async (phase: Exclude<Next, 'stop'>): Promise<Next> => {
+      checkBudget();
+      const closing = phase !== 'explore', forced = phase === 'force' || phase === 'repair';
+      if (phase === 'force') cacheRatio = 0;
+      if (closing) messages.push({ role: 'user', content: instruction });
+      let { raw, bound } = estimateInput(messages, forced);
       const remaining = maxTokens - spent;
-      const reserve = inputBound + Math.max(8_192, closingOutput) + Math.ceil(Buffer.byteLength(closeInstruction) / 2) + 32;
-      const exploration = Math.min(remaining - reserve, Math.floor(maxTokens * 0.85) - spent);
-      if (!closing && (step >= maxSteps - 2 || exploration < inputBound + 1024 || Date.now() - started >= closeAtMs)) {
-        close();
-        [rawInput, inputBound] = estimateInput(messages);
-      }
-      if (closing && !submitRetried && remaining - inputBound < Math.min(maxOutput, Math.max(8_192, closingOutput)) && sentMessages) {
-        // A large tool result can consume the closing window. Submit with the last delivered evidence in that case.
-        const instruction = closingInstruction();
-        let keep = sentMessages;
-        let previous = messages.slice(0, keep);
-        if (previous.at(-1)?.content !== instruction) previous.push({ role: 'user', content: instruction });
-        let [previousRaw, previousBound] = estimateInput(previous);
-        if (previousBound >= remaining && keep > initialMessageCount) {
-          const initialClose: CanonicalMessage[] = [...messages.slice(0, initialMessageCount), { role: 'user', content: instruction }];
-          const coldInput = inputEstimate(initialClose, definitions);
-          if (coldInput < previousBound) {
-            previous = initialClose;
-            keep = initialMessageCount;
-            previousRaw = previousBound = coldInput;
+      const reserve = bound + reserveOutput + Math.ceil(Buffer.byteLength(closeInstruction) / 2) + 32;
+      const allowance = closing ? remaining : Math.min(remaining - reserve, Math.floor(maxTokens * 0.85) - spent);
+      if (!closing && (allowance < bound + 1024 || Date.now() - started >= closeAtMs)) return 'close';
+      if (phase === 'close' && remaining - bound < reserveOutput && sentMessages) {
+        for (const keep of [sentMessages, 2]) {
+          const previous = [...messages.slice(0, keep), { role: 'user' as const, content: instruction }];
+          const estimate = estimateInput(previous, false);
+          if (estimate.bound < bound) {
+            messages.splice(keep, messages.length - keep, previous.at(-1)!);
+            pages.length = 0;
+            stagedIds.clear();
+            ({ raw, bound } = estimate);
           }
-        }
-        if (previousBound < inputBound) {
-          messages.splice(keep, messages.length - keep, ...previous.slice(keep));
-          newlyCovered.clear();
-          stagedSpans.length = 0;
-          pendingEvidence.clear();
-          rawInput = previousRaw;
-          inputBound = previousBound;
+          if (bound < remaining) break;
         }
       }
-      const allowance = closing ? remaining : exploration;
-      const outputBound = Math.min(maxOutput, allowance - inputBound);
-      if (outputBound < 1) {
+      const floor = forced && !internal?.sharedBudget && options.maxTokens === undefined && usage.completionTokens < maxTokens ? closingOutput : 0;
+      const output = Math.min(maxOutput, Math.max(floor, allowance - bound));
+      if (output < 1) {
         limitations.push('Token budget could not fund a submission request.');
-        break;
+        return 'stop';
       }
-      const attempts = Math.min(3, Math.max(1, Math.floor(allowance / (rawInput + outputBound))));
+      const attemptCost = internal?.sharedBudget ? raw + output : bound + Math.min(output, closingOutput);
+      const attempts = Math.min(5, Math.max(3, Math.floor(allowance / attemptCost)));
       sentMessages = messages.length;
-      // A predictable ID only counts for model findings after its tool result or diff was sent.
-      for (const id of pendingEvidence) delivered.set(id, ledger.get(id)!);
-      pendingEvidence.clear();
-      commitSpans();
-      const turn = await requestTurn(usage, model, messages, definitions, signal, outputBound, attempts);
-      const billed = turn.usage;
-      const split = validCacheSplit(billed);
-      spent += chargedTokens(billed, rawInput, outputBound, split);
-      const prevPrefix = billedPrefix;
-      if (billed.promptTokens > 0) {
-        billedPrefix = billed.promptTokens;
-        cacheRatio = split
-          ? (prevPrefix > 0 ? Math.min(1, billed.cacheHitTokens / prevPrefix) : billed.cacheHitTokens / billed.promptTokens)
-          : 0;
-      } else {
-        billedPrefix = 0;
-        cacheRatio = 0;
-      }
-      event({ stage: 'turn', detail: { step: step + 1, stopReason: turn.stopReason, usage: turn.usage,
-        cacheHitRate: turn.usage.promptTokens ? turn.usage.cacheHitTokens / turn.usage.promptTokens : null } });
-      signal.throwIfAborted();
-      const calls = turn.message.toolCalls ?? [];
+      stageDelivery();
+      const before = usage.requests;
+      const override: ModelOverride | undefined = phase === 'repair' && lastSubmitError
+        ? { ...internal?.modelOverride, thinking: true, effort: 'low' } : forced ? forcedModel : internal?.modelOverride;
+      const turn = await requestTurn(usage, model, messages, forced ? submitOnly : tools, signal, output, attempts, override)
+        .catch(error => { spent += (usage.requests - before) * (raw + output); throw error; });
+      const billed = turn.usage, split = validCacheSplit(billed);
+      spent += chargedTokens(billed, raw, output, split);
+      if (internal?.sharedBudget) spent += Math.max(0, billed.requests - 1) * (raw + output);
+      cacheRatio = split ? Math.min(1, billed.cacheHitTokens / (billedPrefix || billed.promptTokens)) : 0;
+      billedPrefix = billed.promptTokens;
+      event({ stage: 'turn', detail: { step: ++step, stopReason: turn.stopReason, usage: billed,
+        cacheHitRate: billed.promptTokens ? billed.cacheHitTokens / billed.promptTokens : null } });
+      checkBudget();
       if (turn.message.role !== 'assistant') throw new Error('Expected assistant message');
-      if (turn.stopReason === 'stop' && closing) break;
       if (turn.stopReason === 'length') {
-        if (lengthRetried || submitRetried) break;
-        lengthRetried = true;
-        if (step === maxSteps - 1) extraClosingTurn = true;
-        closing = false;
-        close();
-        continue;
+        instruction = closeInstruction + ' Keep reasoning brief so there is room for the complete submit_review JSON.';
+        return forced ? 'stop' : 'force';
       }
+      const calls = turn.message.toolCalls ?? [];
+      const reason = turn.stopReason === 'pause_turn' && calls.length ? 'tool_calls' : turn.stopReason;
+      if (reason !== 'tool_calls' && reason !== 'stop') {
+        limitations.push(reason === 'pause_turn' ? 'Model paused without tool calls (pause_turn). Review incomplete.' : `Model stopped: ${reason}`);
+        return 'stop';
+      }
+      if ((reason === 'tool_calls') !== (calls.length > 0)) throw new Error('Tool calls conflict with model finish reason');
+      if (reason === 'stop') return forced ? 'stop' : 'force';
       for (const { id } of calls) {
         if (!id?.trim() || seenIds.has(id)) throw new Error('Missing or duplicate tool_call_id');
         seenIds.add(id);
       }
-      const reason = turn.stopReason === 'pause_turn' && calls.length ? 'tool_calls' : turn.stopReason;
-      if (reason !== 'tool_calls' && reason !== 'stop') {
-        limitations.push(reason === 'pause_turn' ? 'Model paused without tool calls (pause_turn). Review incomplete.' : `Model stopped: ${reason}`);
-        break;
-      }
-      if ((reason === 'tool_calls') !== (calls.length > 0)) throw new Error('Tool calls conflict with model finish reason');
-
       messages.push(turn.message);
-      let repeated = false, explorationBlocked = false, submitRejected = false;
-      const jobs = calls.map((call, index) => {
-        let location: unknown;
+      lastSubmitError = '';
+      const jobs = calls.map(async (call, index) => {
+        let path: string | undefined;
         try {
-          if (closing && ['get_diff', 'read_file', 'search_code'].includes(call.name)) {
-            explorationBlocked = true;
-            throw new Error('Final turn: exploration disabled. Call submit_review now with collected evidence.');
+          if (closing && call.name !== 'submit_review') throw new Error('Final turn: exploration disabled. Call submit_review now with collected evidence.');
+          let args: unknown = JSON.parse(call.arguments);
+          if (phase === 'repair' && call.name === 'submit_review' && args && typeof args === 'object'
+            && Object.keys(args).length === 1 && Object.hasOwn(args, 'arguments') && 'arguments' in args && typeof args.arguments === 'string') {
+            args = JSON.parse(args.arguments);
           }
-          const args: unknown = JSON.parse(call.arguments);
-          if (args && typeof args === 'object' && 'path' in args && typeof args.path === 'string') {
-            location = args.path.slice(0, 1024);
+          if (args && typeof args === 'object' && 'path' in args && typeof args.path === 'string') path = args.path.slice(0, 1024);
+          if (call.name === 'submit_review') {
+            if (index !== calls.length - 1) throw new Error('Submit as the last tool call');
+          } else {
+            const signature = JSON.stringify([call.name, canonical(args)]);
+            if (signatures.has(signature)) {
+              repeated++;
+              throw new Error('Repeated tool request. Use existing evidence or request different information.');
+            }
+            signatures.add(signature);
           }
-          const signature = JSON.stringify([call.name, canonical(args)]);
-          if (call.name !== 'submit_review' && signatures.has(signature)) {
-            repeated = true;
-            throw new Error('Repeated tool request. Submit your review using existing evidence.');
-          }
-          signatures.add(signature);
-          if (call.name === 'submit_review' && index !== calls.length - 1) throw new Error('Submit as the last tool call');
-          return { call, location, run: () => prepare(call.name, args, source, files, signal, prior ? reReviewSubmitSchema : undefined) };
+          return { call, path, apply: await prepare(call.name, args, source, files, signal, prior ? reReviewSubmitSchema : undefined) };
         } catch (error) {
-          return { call, location, run: () => Promise.reject(error) };
+          return { call, path, apply: () => ({ data: { error: toolError(error) } }) };
         }
       });
-      const results = await Promise.all(jobs.map(job => job.run().catch(error => () => ({ data: { error: toolError(error) } }))));
-      signal.throwIfAborted();
-      for (const [index, { call, location }] of jobs.entries()) {
-        const result = results[index](ledger);
-        const { data } = result;
-        if ('submission' in result) submission = result.submission;
-        if ('covered' in result && result.covered && pending.has(result.covered)) newlyCovered.add(result.covered);
-        if ('diffSlice' in result && result.diffSlice && pending.has(result.diffSlice.path)) stagedSpans.push(result.diffSlice);
+      const replies = await Promise.all(jobs);
+      checkBudget();
+      for (const { call, path, apply } of replies) {
+        const result = apply(ledger), { data } = result;
+        if ('submission' in result) answer.submission = result.submission;
+        if ('diffSlice' in result && result.diffSlice && pending.has(result.diffSlice.path)) pages.push(result.diffSlice);
         messages.push({ role: 'tool', toolCallId: call.id, content: fence(redactPayload(data)) });
-        const outcome = data && typeof data === 'object' && 'error' in data ? 'rejected' : 'ok';
-        if (call.name === 'submit_review' && outcome === 'rejected') submitRejected = true;
+        const rejected = data && typeof data === 'object' && 'error' in data;
+        if (rejected && call.name === 'submit_review' && typeof data.error === 'string') {
+          lastSubmitError = redactText(sanitizeOutbound(data.error)).slice(0, 3000);
+        }
         const evidenceId = data && typeof data === 'object' && 'evidenceId' in data ? data.evidenceId : undefined;
-        if (typeof evidenceId === 'string') pendingEvidence.add(evidenceId);
-        event({ stage: 'tool', detail: { name: call.name, path: location, evidenceId, outcome } });
+        if (typeof evidenceId === 'string') stagedIds.add(evidenceId);
+        event({ stage: 'tool', detail: { name: call.name, path, evidenceId, outcome: rejected ? 'rejected' : 'ok' } });
       }
-      if (!submission && submitRetried) break;
-      if (!submission && submitRejected && (closing || step === maxSteps - 1)) {
-        submitRetried = true;
-        if (step === maxSteps - 1) extraClosingTurn = true;
-        messages.push({ role: 'user', content: 'Correct the reported tool errors and call submit_review immediately with the corrected arguments.' });
-      } else if (!submission && explorationBlocked && step === maxSteps - 1) {
-        extraClosingTurn = true;
-        messages.push({ role: 'user', content: closingInstruction() });
+      if (answer.submission) return 'stop';
+      if (closing || (lastSubmitError && calls.length === 1)) {
+        instruction = lastSubmitError
+          ? `Your previous submit_review call was rejected: ${lastSubmitError}\nFix ONLY those validation errors and call submit_review immediately. Send the complete object directly, without an arguments wrapper.`
+          : 'Correct the reported tool errors and call submit_review immediately with the corrected arguments.';
+        return forced ? 'repair' : 'force';
       }
-      if (repeated || turn.stopReason === 'stop') close();
+      return repeated >= 3 ? 'close' : 'explore';
+    };
+
+    const needsSubmission = checked.length > 0 || prior?.priorFindings.some(p => p.category !== 'secret_leak');
+    if (needsSubmission) {
+      let next: Next = light ? 'force' : 'explore';
+      for (let i = 1; i < maxSteps && next === 'explore'; i++) next = await turnOnce('explore');
+      if (next === 'explore' || next === 'close') next = await turnOnce('close');
+      if (next === 'force') next = await turnOnce('force');
+      const repairs = lastSubmitError ? 3 : 1;
+      for (let i = 0; i < repairs && next === 'repair'; i++) next = await turnOnce('repair');
     }
-    coverage = coverage.map(file => pending.has(file.path) ? { ...file, status: 'skipped_budget' } : file);
-    if (submission) {
-      summary = submission.summary;
-      findings.push(...await verify(submission.findings, internal?.allDiffFiles ?? focus?.all ?? files, source, delivered, event, signal));
+    if (answer.submission) {
+      const original = answer.submission, first = findings.length;
+      const input = internal?.allDiffFiles ?? snapshot;
+      findings.push(...await verify(original.findings, input, source, delivered, event, signal, options.diagnostics));
+      const repairs = original.findings.flatMap((f, i) => {
+        if (light || f.evidenceIds.some(id => !delivered.has(id))) return [];
+        return (['triggerAnchor', 'impactAnchor'] as const).flatMap(key => {
+          if (covers(delivered, f.evidenceIds, f[key])) return [];
+          const reads = [...delivered].filter(([id, e]) => e.kind === 'read' && covers(delivered, [id], f[key])).map(([id]) => id);
+          return reads.length ? [{ i, key, reads }] : [];
+        });
+      });
+      if (repairs.length && !pending.size && !stagedIds.size) {
+        const hints = repairs.map(({ i, key, reads }) => 'findings[' + i + '].' + key + ' covered by ' + reads.join(', '));
+        instruction = 'Your evidenceIds do not cover the full cited range. ' + hints.join('. ')
+          + '. Check those reads. Call submit_review again with the original findings in order, adding only supporting evidenceIds. Keep unsupported claims unchanged.';
+        const bound = inputEstimate([...messages, { role: 'user', content: instruction }], submitOnly);
+        if (bound + closingOutput <= maxTokens - spent) {
+          try {
+            await turnOnce('force');
+            for (const i of new Set(repairs.map(r => r.i))) {
+              const prev = original.findings[i], edit = answer.submission.findings[i];
+              if (!edit || edit === prev || !prev.evidenceIds.every(id => edit.evidenceIds.includes(id))) continue;
+              const allowed = new Set([...prev.evidenceIds, ...repairs.filter(r => r.i === i).flatMap(r => r.reads)]);
+              if (edit.evidenceIds.some(id => !allowed.has(id))) continue;
+              if (edit.severity !== prev.severity || edit.category !== prev.category || edit.attribution !== prev.attribution || edit.symbolOrKey !== prev.symbolOrKey) continue;
+              if (JSON.stringify([edit.triggerAnchor, edit.impactAnchor]) !== JSON.stringify([prev.triggerAnchor, prev.impactAnchor])) continue;
+              const [updated] = await verify([{ ...prev, evidenceIds: edit.evidenceIds }], input, source, delivered, event, signal, options.diagnostics);
+              if (updated.status === 'verified') findings[first + i] = updated;
+            }
+          } catch {
+            checkBudget();
+            limitations.push('Citation correction failed. Original evidence retained.');
+          } finally { answer.submission = original; }
+        }
+      }
     }
-    signal.throwIfAborted();
-    if (coverage.some(hasCoverageGap)) limitations.push('Some changed files were unavailable for full review.');
-    else if (available && !submission) limitations.push('Review ended without a validated submission.');
+    checkBudget();
+    if (answer.submission && !coverage.some(c => riskTier(c.path) < 2 && (pending.has(c.path) || hasCoverageGap(c)))) {
+      for (const { path } of deferred) pending.delete(path);
+    }
+    if (pending.size || coverage.some(hasCoverageGap)) limitations.push('Some changed files were unavailable for full review.');
+    else if (needsSubmission && !answer.submission) limitations.push('Review ended without a validated submission.');
     else status = 'COMPLETE';
   } catch (error) {
-    coverage = coverage.map(file => pending.has(file.path) ? { ...file, status: 'skipped_budget' } : file);
-    const interrupted = external?.aborted || Date.now() - started >= maxDurationMs ||
+    const interrupted = signal.aborted || (valid && maxDurationMs !== undefined && Date.now() - started >= maxDurationMs) ||
       (error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name));
     status = interrupted || (error instanceof ModelError && error.retryable) ? 'PARTIAL' : 'FAILED';
     limitations.push(interrupted ? 'Review interrupted or time budget expired.' : toolError(error));
   }
+  internal?.onSpent?.(spent);
+  for (const file of coverage) {
+    if (file.status === 'checked' && (!answer.submission || pending.has(file.path))) file.status = 'skipped_budget';
+  }
+  for (const [id, entry] of localLedger) {
+    const target = !history && ledger.get(id)?.kind === 'diff' && ledger.get(id)?.refs[0]?.path === entry.refs[0]?.path ? id : 'L-' + id;
+    for (const f of findings) if (f.category === 'secret_leak' && f.evidenceIds.includes(id)) f.evidenceIds = [target];
+    ledger.set(target, entry);
+  }
   const unique = deduplicate(findings);
-  const headKeys = prior && !internal?.capture ? await inspectPriorSecrets(source, prior.priorFindings, snapshot, coverage, signal) : undefined;
+  const headKeys = prior && !internal?.capture ? await inspectPriorSecrets(preview, prior.priorFindings, snapshot, coverage, signal) : undefined;
   try {
-    const freshnessTimeout = AbortSignal.timeout(5000);
-    const freshnessSignal = signal ? AbortSignal.any([signal, freshnessTimeout]) : freshnessTimeout;
-    if (!await source.checkFreshness(freshnessSignal)) {
+    if (!await source.checkFreshness(AbortSignal.any([signal, AbortSignal.timeout(30_000)]))) {
       status = 'STALE';
       limitations.push('Workspace changed during review.');
     }
@@ -376,12 +420,11 @@ export async function runSingleReview(
   }
   const blocked = unique.some(item => item.status === 'verified' && (item.severity === 'P0' || (item.severity === 'P1' && failOn === 'p1')));
   const exitCode = status === 'COMPLETE' ? (blocked ? 1 : 0) : status === 'FAILED' ? 3 : 2;
-  const raw = { status, exitCode, findings: unique, summary, coverage, limitations, usage } satisfies ReviewResult;
-  if (internal?.capture) internal.capture(submission?.resolutions ?? [], delivered);
-  else finishReReview(raw, options, snapshot, submission?.resolutions ?? [], delivered, focus?.carried, headLookup(source, fpPaths), source.isExcluded?.bind(source), headKeys);
+  const raw = { status, exitCode, findings: unique, summary: answer.submission?.summary ?? '', coverage, limitations, usage } satisfies ReviewResult;
+  if (internal?.capture) internal.capture(answer.submission?.resolutions ?? [], delivered);
+  else finishReReview(raw, options, snapshot, answer.submission?.resolutions ?? [], delivered, focus?.carried, headLookup(source, fpPaths), source.isExcluded?.bind(source), headKeys);
   const result = redactReview(raw, history);
-  if (localLedger !== ledger) for (const [id, entry] of localLedger) ledger.set('L-' + id, entry);
-  evidenceByResult.set(result, ledger);
+  registerEvidence(result, ledger);
   event({ stage: 'final', detail: { status: result.status, exitCode: result.exitCode, coverage: raw.coverage, limitations } });
   return result;
-};
+}

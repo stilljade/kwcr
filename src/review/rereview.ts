@@ -5,13 +5,14 @@ import { safePath } from '../repo/search.js';
 import { definitions, schemas, type Ledger } from './tools.js';
 import { fingerprintId, mandatory } from './verify.js';
 import { exceedsShardThreshold, sizeCheckedDiffs } from './shard.js';
+import { copyBillingState } from './protocol.js';
 
 export const resolutionDraftSchema = z.strictObject({
   prevId: z.string().min(1).max(128), status: z.enum(['fixed', 'still_open', 'worsened']),
   evidenceIds: z.array(z.string().min(1).max(1200)).max(20), note: z.string().trim().min(1).max(1000),
 });
 export type ResolutionDraft = z.infer<typeof resolutionDraftSchema>;
-const priorLimit = 50, anchorWindow = 25;
+const priorLimit = 200, anchorWindow = 60;
 export const reReviewSubmitSchema = schemas.submit_review.extend({ resolutions: z.array(resolutionDraftSchema).max(priorLimit) });
 export const reReviewDefinitions = definitions.map(tool => tool.function.name !== 'submit_review' ? tool :
   { ...tool, function: { ...tool.function, parameters: z.toJSONSchema(reReviewSubmitSchema) } });
@@ -23,6 +24,8 @@ export function reReviewUserNote(input: ReReviewInput, lang?: Language): string 
       + 'For deleted files use a complete repository-wide head search for remaining references. ' : '')
     + 'Do not trust old conclusions. Independently check each prior P0/P1 on current head with read_file, search_code or get_diff. '
     + `Submit one submit_review.resolutions entry per prevId (fixed, still_open or worsened), citing delivered current head evidence IDs and a brief ${lang === 'en' ? 'English' : 'Chinese'} note. `
+    + 'Check the full effect of the fix across callers, migrations and existing protections. A disproved prior is fixed. An unchanged local line alone does not prove the risk persists. '
+    + 'Do not invent a bypass, historical data or a failed rollout. Separately check the delta for independent regressions. '
     + 'For persistent, superficial or displaced defects, also submit a full finding with current head anchors and mark still_open or worsened.\n';
 }
 const clean = (s: string) => sanitizeOutbound(redactText(s));
@@ -205,6 +208,7 @@ const locations = new WeakMap<FindingResolution, PriorFinding['impactAnchor']>()
 export const priorLocation = (resolution: FindingResolution) => locations.get(resolution);
 export function redactReview(raw: ReviewResult, input?: ReReviewInput) {
   const result = redactPayload(raw, [], true);
+  copyBillingState(raw.usage, result.usage);
   input?.priorFindings.forEach((prior, i) => {
     const resolution = result.reReview?.resolutions[i];
     if (resolution) locations.set(resolution, coordinate(prior.impactAnchor));

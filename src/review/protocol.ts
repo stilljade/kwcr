@@ -1,20 +1,39 @@
-import type { CanonicalMessage, ModelClient, ToolDefinition, Usage } from '../types.js';
+import type { CanonicalMessage, ModelClient, ModelOverride, ToolDefinition, Usage } from '../types.js';
 import { ModelError } from '../llm/errors.js';
+
+// A mixed total and a total with no receipts look identical on the wire. Only the latter can gain a lower bound later.
+const mixed = new WeakSet<Usage>();
+export function copyBillingState(from: Usage, to: Usage) {
+  if (mixed.has(from)) mixed.add(to);
+}
+
+function markUnknown(total: Usage) {
+  total.unknownBilling = true;
+  if (mixed.has(total)) {
+    delete total.knownCostCny;
+    delete total.knownCostUsd;
+  } else {
+    if (total.estimatedCostCny !== null) total.knownCostCny = total.estimatedCostCny;
+    if (total.estimatedCostUsd !== null) total.knownCostUsd = total.estimatedCostUsd;
+  }
+  total.estimatedCostCny = total.estimatedCostUsd = null;
+}
 
 export function mergeUsage(total: Usage, next: Usage): void {
   for (const key of ['requests', 'promptTokens', 'cacheHitTokens', 'cacheMissTokens', 'completionTokens', 'reasoningTokens'] as const) {
     total[key] += next[key];
   }
-  const { estimatedCostCny: cny, estimatedCostUsd: usd } = next;
-  total.unknownBilling ||= next.unknownBilling
-    || (cny === null && usd === null && next.requests > 0)
-    || ((total.estimatedCostCny !== null || cny !== null) && (total.estimatedCostUsd !== null || usd !== null));
-  if (total.unknownBilling) {
-    total.estimatedCostCny = total.estimatedCostUsd = null;
-    return;
-  }
-  if (cny !== null) total.estimatedCostCny = (total.estimatedCostCny ?? 0) + cny;
-  if (usd !== null) total.estimatedCostUsd = (total.estimatedCostUsd ?? 0) + usd;
+  const cny = next.unknownBilling ? next.knownCostCny : next.estimatedCostCny;
+  const usd = next.unknownBilling ? next.knownCostUsd : next.estimatedCostUsd;
+  const hasCny = cny != null || total.estimatedCostCny != null || total.knownCostCny != null;
+  const hasUsd = usd != null || total.estimatedCostUsd != null || total.knownCostUsd != null;
+  if (mixed.has(next) || (hasCny && hasUsd)) mixed.add(total);
+  if (mixed.has(total) || next.unknownBilling || (next.requests > 0 && cny == null && usd == null)) markUnknown(total);
+  if (mixed.has(total)) return;
+  const cnyField = total.unknownBilling ? 'knownCostCny' : 'estimatedCostCny';
+  const usdField = total.unknownBilling ? 'knownCostUsd' : 'estimatedCostUsd';
+  if (cny != null) total[cnyField] = (total[cnyField] ?? 0) + cny;
+  if (usd != null) total[usdField] = (total[usdField] ?? 0) + usd;
 }
 
 export async function within<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -32,11 +51,11 @@ export async function within<T>(work: Promise<T>, signal: AbortSignal): Promise<
 }
 
 export async function requestTurn(total: Usage, model: ModelClient, messages: readonly CanonicalMessage[],
-  tools: readonly ToolDefinition[], signal: AbortSignal, maxOutput: number, maxAttempts: number) {
+  tools: readonly ToolDefinition[], signal: AbortSignal, maxOutput: number, maxAttempts: number, modelOverride?: ModelOverride) {
   // The abort race can settle before a retrying adapter returns its final attempt count.
   let sent: number | undefined;
   try {
-    const pending = model.complete(messages, tools, signal, maxOutput, maxAttempts, n => { sent = n; });
+    const pending = model.complete(messages, tools, signal, maxOutput, maxAttempts, n => { sent = n; }, modelOverride);
     sent ??= 1; // Clients without retry reporting still made one attempt.
     const turn = await within(pending, signal);
     if (!turn.usage.requests) signal.throwIfAborted();
@@ -46,8 +65,7 @@ export async function requestTurn(total: Usage, model: ModelClient, messages: re
     const attempts = Math.max(sent ?? (signal.aborted ? 1 : 0), error instanceof ModelError ? error.attempts : 0);
     if (attempts) {
       total.requests += attempts;
-      total.unknownBilling = true;
-      total.estimatedCostCny = total.estimatedCostUsd = null;
+      markUnknown(total);
     }
     throw error;
   }

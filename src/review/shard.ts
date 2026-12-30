@@ -1,264 +1,398 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { hasCoverageGap, type FileCoverage, type FileDiff, type Finding, type ModelClient, type ReviewEvent, type ReviewFn, type ReviewOptions, type ReviewResult, type SourceView } from '../types.js';
+import { openCheckpoint } from '../checkpoint.js';
 import { emptyUsage } from '../llm/deepseek.js';
 import { renderDiff } from '../repo/diff.js';
-import { redactPayload, redactText, sanitizeOutbound } from '../security/guard.js';
-import { evidenceFor, registerEvidence, riskTier, runSingleReview, type Focus } from './loop.js';
-import { finishReReview, headLookup, inspectPriorSecrets, redactReview, type ResolutionDraft } from './rereview.js';
+import { findDeletedSymbolRefs, testOrDoc } from '../repo/symbols.js';
+import { hash, redactPayload, redactText, sanitizeOutbound } from '../security/guard.js';
+import { hasCoverageGap, type FileCoverage, type FileDiff, type Finding, type ModelClient, type ReviewEvent, type ReviewFn, type ReviewOptions, type ReviewResult, type SourceView } from '../types.js';
+import { evidenceFor, registerEvidence, reviewBudget, reviewSignal, riskTier, runSingleReview, type Focus } from './loop.js';
 import { fingerprint } from './prompt.js';
 import { mergeUsage } from './protocol.js';
-import { toolError, type Ledger } from './tools.js';
+import { finishReReview, headLookup, inspectPriorSecrets, redactReview, type ResolutionDraft } from './rereview.js';
+import { toolError, type Evidence, type Ledger } from './tools.js';
+import { highRisk, referenceGraph, screen, type Decision } from './triage.js';
 import { deduplicate, localFindings } from './verify.js';
 
-const MAX_SHARD_FILES = 18, MAX_SHARD_BYTES = 95_000, CONCURRENCY = 3, MAX_SHARDS = 18;
-export const exceedsShardThreshold = (count: number, bytes: number): boolean => count > MAX_SHARD_FILES || bytes > 100_000;
+const shardBytes = (tier: Tier) => tier === 2 ? 140_000 : 70_000;
+const lightReview = 'Report concrete failures such as crashes, broken bindings or missing release locale keys. Skip wording, style, spacing and wide-screen preferences. '
+  + 'For flagged code, check for missed P0/P1 risks and report lower-impact defects only with a reproducible consequence.';
+export const exceedsShardThreshold = (count: number, bytes: number) => count > 18 || bytes > 100_000;
 export type SizedDiff = { file: FileDiff; bytes: number };
-const moduleKey = (path: string): string => {
-  const parts = path.split('/');
-  return parts.length <= 1 ? '.' : parts.length === 2 ? parts[0] : `${parts[0]}/${parts[1]}`;
-};
+type Tier = 0 | 1 | 2;
+type Shard = { files: FileDiff[]; bytes: number; tier: Tier };
+type SavedPlan = { clean: string[]; minor: string[]; suspects: [string, string][]; shards: { tier: Tier; files: { path: string; offset?: number; len?: number }[] }[] };
+type Graph = ReturnType<typeof referenceGraph>;
+type Deletions = Awaited<ReturnType<typeof findDeletedSymbolRefs>>;
+type Unit = { result: ReviewResult; evidenceEntries: [string, Evidence][]; drafts?: ResolutionDraft[]; sent?: [string, Evidence][] };
 
-export function sizeCheckedDiffs(files: readonly FileDiff[]): { items: SizedDiff[]; totalBytes: number } {
-  let totalBytes = 0;
-  const items: SizedDiff[] = [];
-  for (const file of files) {
-    if (file.status !== 'checked') continue;
-    const bytes = Buffer.byteLength(redactText(renderDiff(file)));
-    totalBytes += bytes;
-    items.push({ file, bytes });
-  }
-  return { items, totalBytes };
+export function sizeCheckedDiffs(files: readonly FileDiff[]) {
+  const items = files.filter(file => file.status === 'checked').map(file => ({ file, bytes: Buffer.byteLength(redactText(renderDiff(file))) }));
+  return { items, totalBytes: items.reduce((sum, item) => sum + item.bytes, 0) };
 }
 
-function tailKey(path: string): string {
-  const normalized = path.replace(/(^|\/)(?:[^/]+\.lproj|values(?:-[^/]+)?)\/(?=[^/]+$)/i, '$1');
-  return normalized === path ? moduleKey(path) : normalized;
+function moduleKey(path: string) {
+  const localized = path.replace(/(^|\/)(?:[^/]+\.lproj|values(?:-[^/]+)?)\/(?=[^/]+$)/i, '$1');
+  return localized === path ? path.slice(0, path.lastIndexOf('/') + 1) : localized;
 }
-type Bin = { files: FileDiff[]; bytes: number };
 
-function groupByPath(items: SizedDiff[], keyFor: (path: string) => string): SizedDiff[][] {
+function components(items: readonly SizedDiff[], graph?: Graph) {
+  const remaining = new Map(items.map(item => [item.file.path, item]));
   const groups = new Map<string, SizedDiff[]>();
-  for (const item of items) {
-    const key = keyFor(item.file.path);
-    const group = groups.get(key);
-    if (group) group.push(item);
-    else groups.set(key, [item]);
+  for (const { file } of items) {
+    if (!remaining.has(file.path)) continue;
+    const part: SizedDiff[] = [], queue = new Set([file.path]);
+    for (const path of queue) {
+      const item = remaining.get(path);
+      if (!item) continue;
+      remaining.delete(path);
+      part.push(item);
+      for (const next of graph?.get(path) ?? []) if (remaining.has(next)) queue.add(next);
+    }
+    const key = part.length > 1 ? '\0' + file.path : Number(file.deleted) + ':' + riskTier(file.path) + ':' + moduleKey(file.path);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(...part);
   }
   return [...groups.values()];
 }
 
-function packShards(first: SizedDiff[], groups: SizedDiff[][], limit = Infinity): Bin[] {
-  const bins: Bin[] = [];
-  const put = (bin: Bin, item: SizedDiff) => { bin.files.push(item.file); bin.bytes += item.bytes; };
-  for (const item of first) {
-    const last = bins.at(-1);
-    if (!last || last.files.length >= MAX_SHARD_FILES || last.bytes + item.bytes > MAX_SHARD_BYTES) {
-      if (bins.length === limit) break;
-      bins.push({ files: [], bytes: 0 });
-    }
-    put(bins.at(-1)!, item);
-  }
+function pack(groups: SizedDiff[][], tier: Tier, count: number, bytes: number): Shard[] {
+  const bins: Shard[] = [];
   for (const group of groups) {
-    const groupBytes = group.reduce((sum, item) => sum + item.bytes, 0);
-    if (group.length <= MAX_SHARD_FILES && groupBytes <= MAX_SHARD_BYTES) {
-      const candidate = bins
-        .filter(bin => bin.files.length + group.length <= MAX_SHARD_FILES && bin.bytes + groupBytes <= MAX_SHARD_BYTES)
-        .sort((a, b) => a.bytes - b.bytes || a.files.length - b.files.length)[0];
-      const target = candidate ?? (bins.push({ files: [], bytes: 0 }), bins.at(-1)!);
-      for (const item of group) put(target, item);
-      continue;
-    }
-    const groupCap = Math.min(MAX_SHARD_FILES, Math.ceil(group.length / Math.max(1, Math.ceil(group.length / MAX_SHARD_FILES))));
-    let current: Bin | undefined;
-    for (const item of group) {
-      if (!current || current.files.length >= groupCap || (current.files.length > 0 && current.bytes + item.bytes > MAX_SHARD_BYTES)) {
-        current = { files: [], bytes: 0 };
-        bins.push(current);
-      }
-      put(current, item);
+    const width = Math.ceil(group.length / Math.ceil(group.length / count));
+    for (let start = 0; start < group.length;) {
+      let size = 0, end = start;
+      do { size += group[end++].bytes; }
+      while (end < group.length && end - start < width && size + group[end].bytes <= bytes);
+      let target = bins.find(b => b.files.length + end - start <= count && b.bytes + size <= bytes);
+      if (!target) bins.push(target = { files: [], tier, bytes: 0 });
+      target.files.push(...group.slice(start, end).map(i => i.file));
+      target.bytes += size;
+      start = end;
     }
   }
   return bins;
 }
 
-export function planShards(items: readonly SizedDiff[]): FileDiff[][] {
-  const tiers: [SizedDiff[], SizedDiff[], SizedDiff[]] = [[], [], []];
-  for (const item of items) tiers[riskTier(item.file.path)].push(item);
-  const [hot, code, tail] = tiers;
-  let codeBins = packShards(hot, groupByPath(code, moduleKey));
-  // Repack in risk order if code alone exceeds the shard budget.
-  if (codeBins.length > MAX_SHARDS) codeBins = packShards([...hot, ...code], [], MAX_SHARDS);
-  const tailBins = packShards([], groupByPath(tail, tailKey));
-  return [...codeBins, ...tailBins.slice(0, MAX_SHARDS - codeBins.length)].map(bin => bin.files);
+function splitLarge(shard: Shard): Shard[] {
+  const { files: [file], tier, bytes } = shard, limit = shardBytes(tier);
+  if (bytes <= limit) return [shard];
+  const pages: Shard[] = [];
+  const total = file.lines.length;
+  for (let offset = 0; offset < total;) {
+    let end = offset, size = 0;
+    while (end < total) {
+      const line = redactText(renderDiff({ ...file, lines: [file.lines[end]] }));
+      const next = size + Number(end > offset) + Buffer.byteLength(line);
+      if (next > limit) break;
+      size = next;
+      end++;
+    }
+    if (end === offset) break;
+    pages.push({ tier, bytes: size, files: [{ ...file, fragment: { offset, total }, lines: file.lines.slice(offset, end) }] });
+    offset = end;
+  }
+  return pages;
 }
 
-function failResult(
-  error: unknown, external: AbortSignal | undefined, deadline: number, source: SourceView,
-  event: (ev: ReviewEvent) => void, ledger: Ledger, options: ReviewOptions, files?: FileDiff[], focus?: Focus,
-  findings: Finding[] = [], coverage: FileCoverage[] = [], shards?: number,
-): ReviewResult {
-  const interrupted = external?.aborted || Date.now() >= deadline
-    || (error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name));
-  const status: ReviewResult['status'] = interrupted ? 'PARTIAL' : 'FAILED';
-  const exitCode: ReviewResult['exitCode'] = status === 'FAILED' ? 3 : 2;
-  const limitations = [...source.limitations, interrupted ? 'Review interrupted or time budget expired.' : toolError(error)];
-  const raw: ReviewResult = { status, exitCode, findings, summary: '', coverage, limitations, usage: emptyUsage(), ...(shards ? { shards } : {}) };
-  finishReReview(raw, options, focus?.all ?? files, [], new Map(), focus?.carried, headLookup(source), source.isExcluded?.bind(source));
-  const result = redactReview(raw, options.reReview);
-  registerEvidence(result, ledger);
-  event({ stage: 'final', detail: { status, exitCode, ...(shards ? { shards } : {}), coverage, limitations } });
-  return result;
+export function planShards(items: readonly SizedDiff[], graph?: Graph, promoted = new Set<string>(), minor = new Set<string>()): Shard[] {
+  const tierOf = (f: FileDiff): Tier => minor.has(f.path) ? 2 : promoted.has(f.path) ? 1 : riskTier(f.path);
+  const core = items.filter(i => tierOf(i.file) !== 2), tail = items.filter(i => tierOf(i.file) === 2);
+  const links = graph ?? referenceGraph(core.map(i => i.file));
+  const groups = [...components(core, links), ...components(tail)].map(group => ({
+    group, tier: Math.min(...group.map(i => tierOf(i.file))) as Tier,
+    deleted: Number(group.every(i => i.file.deleted)),
+  })).sort((a, b) => a.tier - b.tier || a.deleted - b.deleted);
+  return ([0, 1, 2] as const).flatMap(tier => {
+    const batches = groups.filter(g => g.tier === tier).map(g => g.group);
+    return pack(batches, tier, tier === 2 ? 50 : 9, shardBytes(tier));
+  }).flatMap(splitLarge);
 }
+
+function restorePlan(plan: SavedPlan | undefined, rest: SizedDiff[]) {
+  if (!plan || ![plan.clean, plan.minor, plan.suspects, plan.shards].every(Array.isArray)) return;
+  const pending = new Map(rest.map(item => [item.file.path, item])), shards: Shard[] = [];
+  if (plan.clean.some(p => !pending.delete(p)) || plan.suspects.some(s => !Array.isArray(s) || s.length !== 2 || !pending.has(s[0]) || typeof s[1] !== 'string')) return;
+  const suspects = new Map(plan.suspects), minor = new Set(plan.minor);
+  if (suspects.size !== plan.suspects.length || minor.size !== plan.minor.length || plan.minor.some(p => !suspects.has(p))) return;
+  let pages: Shard[] = [];
+  for (const bin of plan.shards) {
+    if (!bin || ![0, 1, 2].includes(bin.tier) || !Array.isArray(bin.files) || !bin.files.length) return;
+    if (!pages.length) {
+      const items = bin.files.map(ref => pending.get(ref?.path)!);
+      if (bin.files.some(ref => !pending.delete(ref?.path))) return;
+      const bytes = items.reduce((n, item) => n + item.bytes, 0);
+      if (items.length > 1 && bytes > shardBytes(bin.tier)) return;
+      pages = splitLarge({ files: items.map(i => i.file), bytes, tier: bin.tier });
+    }
+    const shard = pages.shift();
+    if (!shard || shard.tier !== bin.tier || shard.files.length !== bin.files.length || shard.files.some(({ path, fragment, lines }, i) =>
+      path !== bin.files[i]?.path || fragment?.offset !== bin.files[i].offset || (fragment && lines.length) !== bin.files[i].len)) return;
+    shards.push(shard);
+  }
+  if (!pending.size && !pages.length) return { clean: new Set(plan.clean), suspects, minor, shards };
+}
+
+const unitId = (lane: string, files: FileDiff[]) => lane + '-' + hash(JSON.stringify(files.map(f => [f.path, f.fragment?.offset])));
+const checked = (path: string): FileCoverage => ({ path, status: 'checked' });
+const light = (f: FileDiff) => riskTier(f.path) === 2;
 
 export async function executeShardedReview(
   source: SourceView, model: ModelClient, options: ReviewOptions,
-  emit: ((event: ReviewEvent) => void) | undefined, external: AbortSignal | undefined,
-  prepared?: { started: number; signal: AbortSignal; files: FileDiff[]; shards: FileDiff[][]; focus?: Focus },
+  emit?: (event: ReviewEvent) => void, external?: AbortSignal,
+  prepared?: { started: number; signal: AbortSignal; files: FileDiff[]; shards?: Shard[]; focus?: Focus },
 ): Promise<ReviewResult> {
   const started = prepared?.started ?? Date.now();
-  const { maxSteps = 12, maxTokens = 200_000, maxDurationMs = 180_000, failOn = 'p0' } = options;
-  if (![maxSteps, maxTokens, maxDurationMs].every(n => Number.isSafeInteger(n) && n > 0) || maxDurationMs > 2 ** 31 - 1) {
-    return runSingleReview(source, model, { ...options, shard: false }, emit, external);
-  }
-  let deadline = started + maxDurationMs;
-  const deadlineSignal = () => {
-    const timeout = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
-    return external ? AbortSignal.any([external, timeout]) : timeout;
-  };
-  let signal = prepared?.signal ?? deadlineSignal();
+  const { maxSteps, maxDurationMs, valid } = reviewBudget(options);
+  if (!valid) return runSingleReview(source, model, { ...options, shard: false }, emit, external);
+  const deadline = maxDurationMs === undefined ? Infinity : started + maxDurationMs;
+  const signal = prepared?.signal ?? reviewSignal(external, maxDurationMs);
+  const interrupted = () => signal.aborted || Date.now() >= deadline;
   const event = (value: ReviewEvent) => emit?.(redactPayload(value, [], true));
-
-  let files: FileDiff[], shards: FileDiff[][];
-  try {
-    signal.throwIfAborted();
-    files = prepared?.files ?? await source.diff(signal);
-    shards = prepared?.shards ?? planShards(sizeCheckedDiffs(files).items);
-  } catch (error) { return failResult(error, external, deadline, source, event, new Map(), options); }
-  if (shards.length <= 1) {
-    return runSingleReview(source, model, { ...options, shard: false }, emit, external, { precomputedFiles: files, started, sharedSignal: signal });
-  }
-
-  if (signal.aborted) return failResult(signal.reason, external, deadline, source, event, new Map(), options, files, prepared?.focus);
-  const capped = shards.flat().length < files.filter(file => file.status === 'checked').length;
-  const shardDurationMs = options.maxDurationMs ?? 300_000;
-  if (options.maxDurationMs === undefined) {
-    const effectiveDurationMs = Math.min(1_200_000, Math.max(shardDurationMs, Math.ceil(shards.length / CONCURRENCY) * shardDurationMs));
-    deadline = started + effectiveDurationMs;
-    signal = deadlineSignal();
-  }
-
-  const mergedLedger: Ledger = new Map();
-  const focus = prepared?.focus, prior = options.reReview;
-  const globalLocal = localFindings(focus?.all ?? files, mergedLedger);
-  const drafts: ResolutionDraft[] = [], delivered: Ledger = new Map();
-  const owners = new Map(prior ? shards.flatMap((shard, i) => shard.map(f => [f.path, i] as const)) : []);
-  let fpPaths: string[];
-  try {
-    fpPaths = await source.listFingerprintPaths(signal);
-  } catch (error) {
-    const cov = files.map(({ path, status: st }) => ({ path, status: st === 'checked' ? 'skipped_budget' as const : st }));
-    return failResult(error, external, deadline, source, event, mergedLedger, options, files, focus, deduplicate(globalLocal), cov, shards.length);
-  }
-
-  event({ stage: 'fingerprint', detail: fingerprint(fpPaths) });
-  event({ stage: 'diff', detail: { shards: shards.length, files: files.map(({ path, status }) => ({ path, status })), localFindings: globalLocal.length } });
-
-  const shardResults = new Array<ReviewResult>(shards.length);
-  let cursor = 0;
-  const runWorker = async (workerIndex: number) => {
-    if (workerIndex && !signal.aborted) await delay(workerIndex * 300, undefined, { signal }).catch(() => undefined);
-    while (cursor < shards.length) {
-      const index = cursor++;
-      const shardFiles = shards[index];
-      const shardStarted = Date.now();
-      const remainingMs = deadline - shardStarted;
-      if (signal.aborted || remainingMs <= 0) {
-        shardResults[index] = {
-          status: 'PARTIAL', exitCode: 2, findings: [], summary: '',
-          coverage: shardFiles.map(f => ({ path: f.path, status: 'skipped_budget' })),
-          limitations: ['Review interrupted or time budget expired.'], usage: emptyUsage(),
-        };
-        continue;
+  const focus = prepared?.focus, prior = options.reReview, usage = emptyUsage(), en = options.lang === 'en';
+  const ledger: Ledger = new Map(), delivered: Ledger = new Map(), drafts: ResolutionDraft[] = [];
+  const covered = new Map<string, FileCoverage>(), limitations = new Set(source.limitations), summaries = new Set<string>();
+  const results = new Map<number, Unit>();
+  let files = prepared?.files ?? [], fpPaths: string[] = [], shards: Shard[] = [], findings: Finding[] = [], deletions: Deletions = [];
+  let checkpoint: ReturnType<typeof openCheckpoint>, fatal = false, budgetGap = false, completed = 0;
+  const totalBudget = options.maxTokens ?? Infinity;
+  let totalSpent = 0, inFlightReserved = 0;
+  async function schedule(batches: Shard[], concurrency: number, task: (batch: Shard, index: number, limit: number) => Promise<number>, screening = false) {
+    const remaining = Math.max(0, totalBudget - totalSpent);
+    const slots = Math.min(concurrency, batches.length, Math.max(1, Math.floor(remaining / (screening ? 80_000 : 125_000))));
+    let cursor = 0, active = 0;
+    const waiters = new Set<() => void>();
+    const wakeWorkers = () => {
+      for (const wake of waiters) wake();
+      waiters.clear();
+    };
+    const worker = async (workerIndex: number) => {
+      if (!screening && workerIndex && !options.resume) await delay(workerIndex * 100, undefined, { signal }).catch(() => {});
+      while (cursor < batches.length && !interrupted() && !fatal) {
+        const available = Math.max(0, totalBudget - totalSpent - inFlightReserved);
+        if (available === 0) {
+          if (active > 0) {
+            await new Promise<void>(resolve => waiters.add(resolve));
+            continue;
+          }
+          if (!options.resume || !checkpoint) {
+            budgetGap = true;
+            return;
+          }
+        }
+        const shard = batches[cursor];
+        const cap = screening ? 80_000 : shard.files.length >= 12 || shard.bytes > 50_000 ? 800_000 : 600_000;
+        const pendingSlots = Math.min(slots - active, batches.length - cursor);
+        const reserved = Math.min(cap, Math.ceil(available / pendingSlots));
+        let spent = 0;
+        active++;
+        inFlightReserved += reserved;
+        try {
+          spent = await task(shard, cursor++, reserved);
+        } catch (error) {
+          fatal = true;
+          limitations.add(toolError(error));
+        } finally {
+          inFlightReserved -= reserved;
+          totalSpent += spent;
+          active--;
+          wakeWorkers();
+        }
       }
-      const shardPaths = new Set(shardFiles.map(f => f.path));
-      const siblingPaths = files.filter(f => !shardPaths.has(f.path)).slice(0, 80).map(f => redactText(sanitizeOutbound(f.path)));
-      const shardSource: SourceView = {
-        limitations: [], diff: async () => shardFiles,
-        read: (path, side, sig) => source.read(path, side, sig),
-        search: (query, prefix, sig, opts) => source.search(query, prefix, sig, opts),
-        listFingerprintPaths: async () => fpPaths, checkFreshness: async () => true,
-      };
-      const prefix = `S${index + 1}-`;
-      const shardEmit = emit ? (ev: ReviewEvent) => {
-        if (ev.stage !== 'turn' && ev.stage !== 'tool' && ev.stage !== 'verifier') return;
-        const base: Record<string, unknown> = ev.detail && typeof ev.detail === 'object'
-          ? { ...(ev.detail as Record<string, unknown>) } : { value: ev.detail };
-        if (ev.stage === 'tool' && typeof base.evidenceId === 'string') base.evidenceId = prefix + base.evidenceId;
-        event({ stage: ev.stage, detail: { shard: index + 1, ...base } });
-      } : undefined;
-      const priorFindings = prior?.priorFindings.filter(p => (owners.get(p.triggerAnchor.path) ?? owners.get(p.impactAnchor.path) ?? 0) === index);
-      const capture = (answers: ResolutionDraft[], sent: Ledger) => {
-        for (const [id, entry] of sent) delivered.set(prefix + id, entry);
-        for (const answer of answers) if (priorFindings?.some(p => p.id === answer.prevId))
-          drafts.push({ ...answer, evidenceIds: answer.evidenceIds.map(id => prefix + id) });
-      };
-      const shardBytes = sizeCheckedDiffs(shardFiles).totalBytes;
-      const shardTokens = options.maxTokens ?? (shardFiles.length >= 12 || shardBytes > 50_000 ? 320_000 : maxTokens);
-      shardResults[index] = await runSingleReview(
-        shardSource, model, { ...options, ...(prior && { reReview: { ...prior, priorFindings: priorFindings! } }),
-          maxTokens: shardTokens, maxDurationMs: Math.min(shardDurationMs, remainingMs), shard: false },
-        shardEmit, signal, { started: shardStarted, capture: prior ? capture : undefined, skipLocal: true, siblingPaths,
-          precomputedFiles: shardFiles, allDiffFiles: focus?.all ?? files, precomputedFingerprintPaths: fpPaths },
-      );
+    };
+    signal.addEventListener('abort', wakeWorkers, { once: true });
+    try {
+      await Promise.all(Array.from({ length: slots }, (_, i) => worker(i)));
+      if (totalSpent > totalBudget) budgetGap = true;
+    } finally {
+      signal.removeEventListener('abort', wakeWorkers);
     }
-  };
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, shards.length) }, (_, index) => runWorker(index)));
-
-  const remappedFindings: Finding[] = [], summaries: string[] = [];
-  const shardCoverage = new Map<string, FileCoverage>(), limitationSet = new Set<string>(source.limitations);
-  if (capped) limitationSet.add(`Automatic sharding stopped at ${MAX_SHARDS} shards. Lower-priority files were skipped.`);
-  const usage = emptyUsage();
-  for (let i = 0; i < shards.length; i++) {
-    const res = shardResults[i], prefix = `S${i + 1}-`;
-    for (const [id, entry] of evidenceFor(res)) mergedLedger.set(prefix + id, entry);
-    for (const finding of res.findings) {
-      remappedFindings.push({
-        ...finding, evidenceIds: finding.evidenceIds.map(id => prefix + id),
-        guardCheck: { ...finding.guardCheck, evidenceIds: finding.guardCheck.evidenceIds.map(id => prefix + id) },
-      });
-    }
-    for (const cov of res.coverage) shardCoverage.set(cov.path, cov);
-    mergeUsage(usage, res.usage);
-    const cleanSummary = res.summary.trim();
-    if (cleanSummary && !summaries.includes(cleanSummary)) summaries.push(cleanSummary);
-    for (const lim of res.limitations) limitationSet.add(lim);
   }
-
-  const coverage: FileCoverage[] = files.map(file => file.status === 'checked'
-    ? (shardCoverage.get(file.path) ?? { path: file.path, status: 'skipped_budget' }) : { path: file.path, status: file.status });
-  if (coverage.some(hasCoverageGap)) limitationSet.add('Some changed files were unavailable for full review.');
-  let status: ReviewResult['status'] = shardResults.some(r => r.status === 'FAILED') ? 'FAILED'
-    : (shardResults.some(r => r.status !== 'COMPLETE') || coverage.some(hasCoverageGap)) ? 'PARTIAL' : 'COMPLETE';
-  const headKeys = prior && await inspectPriorSecrets(source, prior.priorFindings, focus?.all ?? files, coverage, signal);
+  const cache = new Map<string, Promise<string>>();
+  const credentialPaths = new Set(prior?.priorFindings.filter(p => p.category === 'secret_leak').map(p => p.impactAnchor.path));
+  const read: SourceView['read'] = (path, side, sig) => {
+    if (side !== 'head' || !credentialPaths.has(path)) return source.read(path, side, sig);
+    if (!cache.has(path)) cache.set(path, source.read(path, side, sig));
+    return cache.get(path)!;
+  };
   try {
-    if (!await source.checkFreshness(AbortSignal.any([signal, AbortSignal.timeout(5000)]))) {
+    files = prepared?.files ?? await source.diff(signal);
+    for (const f of files) if (f.oldPath && credentialPaths.has(f.oldPath)) credentialPaths.add(f.path);
+    const { items } = sizeCheckedDiffs(files);
+    if (!prepared?.shards && options.resume) checkpoint = openCheckpoint(focus?.all ?? files, options);
+    const savedPlan = checkpoint?.get<SavedPlan>('plan-v2');
+    if (!savedPlan && !prepared?.shards && items.length <= 18 && !items.some(i => light(i.file))
+      && ((!options.shard && items.length === 1) || planShards(items).length <= 1)) {
+      return runSingleReview(source, model, { ...options, shard: false }, emit, external, { focus, precomputedFiles: files, started, sharedSignal: signal });
+    }
+    findings = localFindings(focus?.all ?? files, ledger);
+    signal.throwIfAborted();
+    checkpoint ??= openCheckpoint(focus?.all ?? files, options);
+    fpPaths = await source.listFingerprintPaths(signal);
+    event({ stage: 'fingerprint', detail: fingerprint(fpPaths) });
+    const priorPaths = new Set(prior?.priorFindings.concat(prior.overflowPrior ?? []).flatMap(p => [p.triggerAnchor.path, p.impactAnchor.path]));
+    const promoted = new Set<string>();
+    const bulk = items.length > 25 && !prepared?.shards;
+    for (const { file: { path, oldPath } } of items) {
+      if (oldPath && priorPaths.has(oldPath)) priorPaths.add(path);
+      if (options.deep && riskTier(path) === 2 && /\.(?:[cm]?[jt]sx?|kts?|java|swift|go|py|rs|rb|php|cs|cpp|cc|[ch]|scala|dart|vue|svelte|mm?)$/i.test(path)) promoted.add(path);
+      if (!testOrDoc(path)) continue;
+      if (options.deep || priorPaths.has(path) || (oldPath && !testOrDoc(oldPath))) promoted.add(path);
+      else if (bulk) covered.set(path, checked(path));
+    }
+    const local = covered.size;
+    if (local) summaries.add(en ? `Local secret scan cleared ${local} test/doc file(s).` : `本地密钥扫描核销 ${local} 个测试/文档文件。`);
+    const removed = items.filter(({ file: f }) => bulk && f.deleted && riskTier(f.path) !== 0 && !priorPaths.has(f.path) && !covered.has(f.path)
+      && (/\.(?:[jt]sx?|kt|java|py|go|rs|swift)$/i.test(f.path) || /(?:^|\/)res\/layout\/[^/]+\.xml$/.test(f.path))).map(i => i.file);
+    if (removed.length) {
+      const id = unitId('static-r3', removed);
+      const saved = checkpoint?.get<{ deletions: Deletions }>(id);
+      deletions = saved?.deletions ?? await findDeletedSymbolRefs(removed, source, signal);
+      for (const deletion of deletions) if (deletion.verifiedClean && !options.deep) covered.set(deletion.path, checked(deletion.path));
+      for (const file of removed) if (!covered.has(file.path)) promoted.add(file.path);
+      if (!saved) checkpoint?.save(id, { deletions, coverage: [...covered.values()], usage: emptyUsage(), findings: [], summary: '', evidenceEntries: [] });
+    }
+    const cleared = covered.size - local;
+    if (cleared) summaries.add(en ? `Static checks cleared ${cleared} deletion(s).` : `本地静态检查核销 ${cleared} 个删除文件。`);
+    const rest = items.filter(i => !covered.has(i.file.path));
+    const core = rest.filter(i => !light(i.file) || promoted.has(i.file.path)).map(i => i.file);
+    const active = rest.filter(({ file }) => !file.deleted && riskTier(file.path) === 1);
+    const { shards: frozen, clean = new Set<string>(), suspects = new Map<string, string>(), minor = new Set<string>() } = restorePlan(savedPlan, rest) ?? {};
+    const screening = active.length > 40 && !options.deep && !prepared?.shards;
+    if (screening && !frozen) {
+      const candidates = active.filter(i => !priorPaths.has(i.file.path) && i.bytes <= 70_000 && !highRisk(i.file));
+      const batches = pack(components(candidates), 1, 25, 70_000);
+      await schedule(batches, 8, async ({ files }, _, limit) => {
+        const id = unitId('screen', files);
+        let decision = checkpoint?.get<{ decision: Decision }>(id)?.decision, spent = 0;
+        if (!decision && limit > 0) {
+          const response = await screen(files, model, options, signal, limit);
+          mergeUsage(usage, response.usage);
+          spent = response.spent;
+          decision = response.decision;
+          if (decision) checkpoint?.save(id, { decision, coverage: decision.clean.map(checked), usage: response.usage, findings: [], summary: '', evidenceEntries: [] });
+        }
+        if (decision) {
+          for (const path of decision.clean) clean.add(path);
+          for (const { path, reason, severity } of decision.suspects) {
+            suspects.set(path, reason);
+            if (active.length > 100 && severity === 'minor') minor.add(path);
+          }
+        }
+        return spent;
+      }, true);
+      if (suspects.size > minor.size && clean.size) {
+        const direct = referenceGraph(core, true);
+        for (const path of suspects.keys()) if (!minor.has(path)) for (const neighbor of direct.get(path) ?? []) clean.delete(neighbor);
+      }
+    }
+    if (screening) {
+      for (const path of clean) covered.set(path, checked(path));
+      summaries.add(en ? `Fast screening cleared ${clean.size} file(s).` : `快速批筛核销 ${clean.size} 个文件。`);
+    }
+    const graph = referenceGraph(core.filter(f => !clean.has(f.path) && !minor.has(f.path)));
+    shards = prepared?.shards ?? frozen ?? planShards(rest.filter(i => !clean.has(i.file.path)), graph, promoted, minor);
+    if (!prepared?.shards && !frozen && !interrupted() && !fatal) checkpoint?.save('plan-v2', {
+      clean: [...clean], minor: [...minor], suspects: [...suspects],
+      shards: shards.map(({ tier, files }) => ({ tier, files: files.map(({ path, fragment, lines }) => ({ path, offset: fragment?.offset, len: fragment && lines.length })) })),
+    } satisfies SavedPlan);
+    event({ stage: 'diff', detail: { shards: shards.length, files: files.map(({ path, status }) => ({ path, status })), localFindings: findings.length } });
+    const broadcast = new Set<string>();
+    const siblings = bulk ? rest.map(i => i.file.path) : files.map(f => f.path);
+    const owners = new Map(shards.flatMap((shard, i) => shard.files.map(f => [f.path, i] as const)));
+    for (const [i, shard] of shards.entries()) for (const f of shard.files) if (f.oldPath && !owners.has(f.oldPath)) owners.set(f.oldPath, i);
+    await schedule(shards, 8, async ({ files: subset, tier }, index, limit) => {
+      const id = unitId(tier === 2 ? 'light-r3' : 'deep', subset);
+      let unit = checkpoint?.get<Unit>(id), spent = 0;
+      const prefix = `S${index + 1}-`;
+      const reused = !!unit;
+      if (unit) unit.result.usage = emptyUsage();
+      else {
+        if (!limit) { budgetGap = true; return 0; }
+        const paths = new Set(subset.map(f => f.path));
+        const neighbors = new Set(subset.flatMap(f => [...(graph.get(f.path) ?? [])]));
+        const siblingPaths = tier === 2 && bulk ? [] : [...new Set([...neighbors, ...siblings])].filter(p => !paths.has(p)).slice(0, 200).map(p => redactText(sanitizeOutbound(p)));
+        const priorFindings = prior?.priorFindings.filter(p => (owners.get(p.triggerAnchor.path) ?? owners.get(p.impactAnchor.path) ?? 0) === index);
+        const shardSource: SourceView = { ...source, limitations: [], read, diff: async () => subset, checkFreshness: async () => true };
+        const shardEmit = (ev: ReviewEvent) => {
+          if (!['turn', 'tool', 'verifier'].includes(ev.stage)) return;
+          const detail = ev.detail as Record<string, unknown>;
+          event({ stage: ev.stage, detail: { ...detail, shard: index + 1, ...(typeof detail.evidenceId === 'string' && { evidenceId: prefix + detail.evidenceId }) } });
+        };
+        let answers: ResolutionDraft[] | undefined, sent: [string, Evidence][] | undefined;
+        const result = await runSingleReview(shardSource, model, { ...options, shard: false,
+          ...(tier === 2 && bulk && { context: [lightReview, options.context].filter(Boolean).join('\n') }),
+          maxSteps, maxDurationMs: maxDurationMs === undefined ? undefined : Math.max(1, deadline - Date.now()),
+          ...(prior && { reReview: { ...prior, priorFindings: priorFindings! } }) }, shardEmit, signal, {
+          skipLocal: true, precomputedFiles: subset, allDiffFiles: focus?.all ?? files, precomputedFingerprintPaths: fpPaths,
+          shardLimit: limit, sharedBudget: options.maxTokens !== undefined, singleShotNoTools: tier === 2, forceReview: tier !== 2, siblingPaths,
+          danglingRefs: deletions.filter(d => paths.has(d.path)).flatMap(d => d.danglingRefs),
+          suspects: subset.filter(f => suspects.has(f.path)).map(f => ({ path: f.path, reason: suspects.get(f.path)! })),
+          capture: prior ? (drafts, ledger) => { answers = drafts.filter(d => priorFindings?.some(p => p.id === d.prevId)); sent = [...ledger]; } : undefined,
+          onSpent: amount => { spent = amount; },
+        });
+        unit = { result, evidenceEntries: [...evidenceFor(result)], drafts: answers, sent };
+        results.set(index, unit);
+        if (result.status === 'COMPLETE') checkpoint?.save(id, unit);
+      }
+      results.set(index, unit);
+      const fresh = [...(completed ? [] : findings), ...(reused ? [] : unit.result.findings)].filter(f => {
+        if (f.status !== 'verified' || f.severity === 'P2' || broadcast.has(f.id)) return false;
+        broadcast.add(f.id);
+        return true;
+      });
+      event({ stage: 'shard', detail: { shard: index + 1, total: shards.length, completed: ++completed, status: unit.result.status,
+        verifiedFindings: fresh
+          .map(f => ({ severity: f.severity, title: f.title, path: f.impactAnchor.path, line: f.impactAnchor.startLine })) } });
+      return spent;
+    });
+  } catch (error) { fatal = !interrupted(); if (fatal) limitations.add(toolError(error)); }
+
+  const acceptedRows = new Map<string, number>();
+  for (const [index, unit] of [...results].sort(([a], [b]) => a - b)) {
+    const prefix = `S${index + 1}-`, remap = (id: string) => prefix + id;
+    for (const [id, entry] of unit.evidenceEntries) ledger.set(remap(id), entry);
+    for (const [id, entry] of unit.sent ?? []) delivered.set(remap(id), entry);
+    for (const answer of unit.drafts ?? []) drafts.push({ ...answer, evidenceIds: answer.evidenceIds.map(remap) });
+    const res = unit.result;
+    for (const f of res.findings) findings.push({ ...f, evidenceIds: f.evidenceIds.map(remap), guardCheck: { ...f.guardCheck, evidenceIds: f.guardCheck.evidenceIds.map(remap) } });
+    const [first] = shards[index].files;
+    if (first.fragment) {
+      if (res.status === 'COMPLETE' && res.coverage[0]?.status === 'checked') {
+        const n = (acceptedRows.get(first.path) ?? 0) + first.lines.length;
+        acceptedRows.set(first.path, n);
+        if (n === first.fragment.total) covered.set(first.path, checked(first.path));
+      }
+    } else for (const cov of res.coverage) covered.set(cov.path, cov);
+    mergeUsage(usage, res.usage);
+    if (res.summary.trim()) summaries.add(res.summary.trim());
+    for (const limitation of res.limitations) limitations.add(limitation);
+  }
+  const coverage: FileCoverage[] = files.map(({ path, status }) => covered.get(path) ?? { path, status: status === 'checked' ? 'skipped_budget' : status });
+  if (interrupted()) limitations.add('Review interrupted or time budget expired.');
+  if (budgetGap) limitations.add(en ? 'Global token budget exhausted.' : '全局 Token 预算已耗尽。');
+  if (coverage.some(hasCoverageGap)) limitations.add('Some changed files were unavailable for full review.');
+  const failed = (fatal && !results.size) || (shards.length && results.size === shards.length && [...results.values()].every(u => u.result.status === 'FAILED'));
+  let status: ReviewResult['status'] = failed ? 'FAILED' : interrupted() || fatal || budgetGap || coverage.some(hasCoverageGap)
+    || [...results.values()].some(u => u.result.status !== 'COMPLETE') ? 'PARTIAL' : 'COMPLETE';
+  const headKeys = prior && await inspectPriorSecrets({ ...source, read }, prior.priorFindings, focus?.all ?? files, coverage, signal);
+  try {
+    if (!await source.checkFreshness(AbortSignal.any([signal, AbortSignal.timeout(30_000)]))) {
       status = 'STALE';
-      limitationSet.add('Workspace changed during review.');
+      limitations.add('Workspace changed during review.');
     }
   } catch {
     if (status !== 'FAILED') status = 'PARTIAL';
-    limitationSet.add('Could not confirm workspace freshness.');
+    limitations.add('Could not confirm workspace freshness.');
   }
-
-  const unique = deduplicate([...globalLocal, ...remappedFindings]);
-  const limitations = [...limitationSet], summary = summaries.join(options.lang === 'en' ? '; ' : '；').slice(0, 3000);
-  const blocked = unique.some(item => item.status === 'verified' && (item.severity === 'P0' || (item.severity === 'P1' && failOn === 'p1')));
-  const exitCode: ReviewResult['exitCode'] = status === 'COMPLETE' ? (blocked ? 1 : 0) : status === 'FAILED' ? 3 : 2;
-  const raw: ReviewResult = { status, exitCode, findings: unique, summary, coverage, limitations, usage, shards: shards.length };
+  const unique = deduplicate(findings);
+  const blocked = unique.some(f => f.status === 'verified' && (f.severity === 'P0' || f.severity === 'P1' && options.failOn === 'p1'));
+  const raw: ReviewResult = { status, exitCode: status === 'COMPLETE' ? (blocked ? 1 : 0) : status === 'FAILED' ? 3 : 2,
+    findings: unique, summary: [...summaries].join(en ? '; ' : '；'), coverage, limitations: [...limitations], usage, ...(shards.length && { shards: shards.length }) };
   finishReReview(raw, options, focus?.all ?? files, drafts, delivered, focus?.carried, headLookup(source, fpPaths), source.isExcluded?.bind(source), headKeys);
   const result = redactReview(raw, prior);
-  registerEvidence(result, mergedLedger);
-  event({ stage: 'final', detail: { status: result.status, exitCode: result.exitCode, shards: shards.length, coverage: raw.coverage, limitations } });
+  registerEvidence(result, ledger);
+  checkpoint?.finish(result);
+  event({ stage: 'final', detail: { status: result.status, exitCode: result.exitCode, shards: shards.length, coverage: raw.coverage, limitations: raw.limitations } });
   return result;
 }
 

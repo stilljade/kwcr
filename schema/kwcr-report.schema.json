@@ -192,6 +192,8 @@
         "reasoningTokens": { "type": "integer", "minimum": 0 },
         "estimatedCostCny": { "type": ["number", "null"], "description": "Estimated cost in Chinese Yuan (CNY) when billed in CNY, otherwise null." },
         "estimatedCostUsd": { "type": ["number", "null"] },
+        "knownCostCny": { "type": "number", "minimum": 0, "description": "Known CNY subtotal of successful requests when total billing is unknown and currencies are not mixed." },
+        "knownCostUsd": { "type": "number", "minimum": 0, "description": "Known USD subtotal of successful requests when total billing is unknown and currencies are not mixed." },
         "unknownBilling": { "type": "boolean" }
       }
     }

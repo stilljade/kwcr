@@ -1,9 +1,7 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { CanonicalMessage, ModelClient, StopReason, ToolDefinition } from '../types.js';
-import { redactPayload } from '../security/guard.js';
-import { applyBilling, cleanOutbound, emptyUsage, readJsonBody, isLoopbackEndpoint, safeEndpoint, type ClientConfig } from './deepseek.js';
-import { ModelError, retryDelay, createRateLimiter } from './errors.js';
+import { applyBilling, emptyUsage, postWithRetry, isLoopbackEndpoint, safeEndpoint, type ClientConfig } from './deepseek.js';
+import { ModelError, createRateLimiter } from './errors.js';
 
 const count = z.int().nonnegative();
 const openaiResponseSchema = z.object({
@@ -24,7 +22,7 @@ const openaiResponseSchema = z.object({
 });
 const anthropicResponseSchema = z.object({
   content: z.array(z.object({
-    type: z.string(), text: z.string().optional(), thinking: z.string().optional(),
+    type: z.string(), text: z.string().optional(), thinking: z.string().optional(), signature: z.string().optional(), data: z.string().optional(),
     id: z.string().optional(), name: z.string().optional(), input: z.unknown().optional(),
   })),
   stop_reason: z.enum(['end_turn', 'tool_use', 'max_tokens', 'stop_sequence', 'refusal', 'pause_turn']).nullable(),
@@ -32,58 +30,6 @@ const anthropicResponseSchema = z.object({
     input_tokens: count, output_tokens: count, cache_read_input_tokens: count.optional(), cache_creation_input_tokens: count.optional(),
   }).nullish(),
 });
-
-async function postWithRetry(options: {
-  limiter: ReturnType<typeof createRateLimiter>; onAttempts?: (sent: number) => void;
-  endpoint: URL; headers: Record<string, string>; body: unknown; apiKey: string;
-  fetchImpl: typeof fetch; timeoutMs: number; maxBytes: number; signal: AbortSignal; maxAttempts: number;
-}): Promise<{ rawBody: unknown; attempt: number }> {
-  const { limiter, endpoint, headers, body, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts } = options;
-  options.onAttempts?.(0);
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    signal.throwIfAborted();
-    await limiter.wait(signal, attempt - 1);
-    signal.throwIfAborted();
-    const attemptTimeout = AbortSignal.timeout(timeoutMs), requestSignal = AbortSignal.any([signal, attemptTimeout]);
-    let response: Response | undefined;
-    try {
-      options.onAttempts?.(attempt);
-      response = await fetchImpl(endpoint, {
-        method: 'POST', redirect: 'error', signal: requestSignal, headers,
-        body: JSON.stringify(redactPayload(cleanOutbound(body), [apiKey])),
-      });
-    } catch (error) {
-      if (error instanceof ModelError) throw error;
-      if (signal.aborted || attempt === maxAttempts) {
-        throw new ModelError(signal.aborted ? 'Model request interrupted'
-          : attemptTimeout.aborted ? 'Model request timed out' : 'Model network failure', attempt, true);
-      }
-    }
-    if (!response?.ok) {
-      const status = response?.status;
-      await response?.body?.cancel().catch(() => undefined);
-      const header = response?.headers.get('retry-after') ?? null;
-      const wait = status === 429 ? limiter.backoff(header, attempt) : retryDelay(header, attempt);
-      const retryable = status === undefined || status === 429 || status >= 500;
-      if (!retryable || attempt === maxAttempts || wait > 30_000) {
-        const reason = status ? `Model HTTP ${status}` : attemptTimeout.aborted ? 'Model request timed out' : 'Model network failure';
-        throw new ModelError(reason, attempt, retryable);
-      }
-      try { await delay(wait, undefined, { signal }); } catch { throw new ModelError('Model retry interrupted', attempt); }
-      continue;
-    }
-    try {
-      return { rawBody: await readJsonBody(response, requestSignal, attempt, maxBytes), attempt };
-    } catch (error) {
-      if (error instanceof ModelError) throw error;
-      if (signal.aborted || attempt === maxAttempts) {
-        throw new ModelError(signal.aborted ? 'Model request interrupted' : 'Model request timed out', attempt, true);
-      }
-      try { await delay(retryDelay(null, attempt), undefined, { signal }); } catch { throw new ModelError('Model retry interrupted', attempt); }
-    }
-  }
-  throw new ModelError('Model attempts exhausted', maxAttempts, true);
-}
 
 function openaiWire(message: CanonicalMessage) {
   if (message.role === 'tool') return { role: 'tool', tool_call_id: message.toolCallId, content: message.content ?? '' };
@@ -98,7 +44,7 @@ function openaiWire(message: CanonicalMessage) {
 export function openaiClient(config: ClientConfig): ModelClient {
   const limiter = createRateLimiter();
   const fetchImpl = config.fetchImpl ?? fetch, model = config.model ?? 'gpt-5';
-  const timeoutMs = config.timeoutMs ?? 150_000, maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
+  const timeoutMs = config.timeoutMs ?? 600_000, maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
   const endpoint = safeEndpoint(config.baseUrl, 'https://api.openai.com/v1');
   const apiKey = config.apiKey.trim();
   if ((!apiKey && !isLoopbackEndpoint(endpoint)) || !model.trim()) throw new Error('Missing API key or model');
@@ -107,13 +53,15 @@ export function openaiClient(config: ClientConfig): ModelClient {
   const reasoningModel = /^(?:gpt-5(?:$|[.-])|(?:o1|o3|o4)(?:$|-))/i.test(model);
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/, '').replace(/\/+$/, '') + '/chat/completions';
   return {
-    async complete(messages, tools, signal, maxOutputTokens, maxAttempts = 3, onAttempts) {
+    async complete(messages, tools, signal, maxOutputTokens, maxAttempts = 3, onAttempts, override) {
+      const useThinking = override?.thinking ?? config.thinking ?? true;
+      const depth = override?.effort ?? config.effort;
       const tokenLimit = firstParty ? { max_completion_tokens: maxOutputTokens } : { max_tokens: maxOutputTokens };
-      const effort = config.thinking !== false && config.effort && firstParty
-        ? { reasoning_effort: config.effort === 'max' ? 'high' : config.effort } : {};
+      const effort = useThinking && depth && firstParty
+        ? { reasoning_effort: depth === 'max' ? 'high' : depth } : {};
       const body = {
         model, messages: messages.map(openaiWire), ...(tools.length ? { tools } : {}), stream: false,
-        ...tokenLimit, ...effort, ...(config.thinking === false && !reasoningModel ? { temperature: 0 } : {}),
+        ...tokenLimit, ...effort, ...(!useThinking && !reasoningModel ? { temperature: 0 } : {}),
       };
       const { rawBody, attempt } = await postWithRetry({
         limiter, endpoint, headers, body, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, onAttempts,
@@ -143,7 +91,8 @@ export function openaiClient(config: ClientConfig): ModelClient {
   };
 }
 
-function anthropicWire(messages: readonly CanonicalMessage[], tools: readonly ToolDefinition[]) {
+type ThinkingHistory = WeakMap<CanonicalMessage, Record<string, unknown>[]>;
+function anthropicWire(messages: readonly CanonicalMessage[], tools: readonly ToolDefinition[], history: ThinkingHistory) {
   const system = messages.filter(m => m.role === 'system' && m.content).map(m => m.content!).join('\n\n') || undefined;
   const converted: { role: 'user' | 'assistant'; content: Record<string, unknown>[] }[] = [];
   const push = (role: 'user' | 'assistant', blocks: Record<string, unknown>[]) => {
@@ -155,7 +104,7 @@ function anthropicWire(messages: readonly CanonicalMessage[], tools: readonly To
     if (m.role === 'user') push('user', [{ type: 'text', text: m.content ?? '' }]);
     else if (m.role === 'tool') push('user', [{ type: 'tool_result', tool_use_id: m.toolCallId ?? '', content: m.content ?? '' }]);
     else {
-      const blocks: Record<string, unknown>[] = [];
+      const blocks = [...(history.get(m) ?? [])];
       if (m.content) blocks.push({ type: 'text', text: m.content });
       let input: unknown = {};
       for (const call of m.toolCalls ?? []) {
@@ -176,19 +125,25 @@ function anthropicWire(messages: readonly CanonicalMessage[], tools: readonly To
 export function anthropicClient(config: ClientConfig): ModelClient {
   const limiter = createRateLimiter();
   const fetchImpl = config.fetchImpl ?? fetch, model = config.model ?? 'claude-sonnet-4-5';
-  const timeoutMs = config.timeoutMs ?? 150_000, maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
+  const timeoutMs = config.timeoutMs ?? 600_000, maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
   const endpoint = safeEndpoint(config.baseUrl, 'https://api.anthropic.com/v1');
   const apiKey = config.apiKey.trim();
   if ((!apiKey && !isLoopbackEndpoint(endpoint)) || !model.trim()) throw new Error('Missing API key or model');
   const headers = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', ...(apiKey ? { 'x-api-key': apiKey } : {}) };
+  // Preserve signed thinking blocks across tool results without putting them in logs or the public message schema.
+  const history: ThinkingHistory = new WeakMap();
   const basePath = endpoint.pathname.replace(/\/+$/, '').replace(/\/messages$/, '').replace(/\/+$/, '');
   endpoint.pathname = (basePath || '/v1') + '/messages';
   return {
-    async complete(messages, tools, signal, maxOutputTokens, maxAttempts = 3, onAttempts) {
-      const { system, messages: wireMessages, tools: wireTools } = anthropicWire(messages, tools);
+    async complete(messages, tools, signal, maxOutputTokens, maxAttempts = 3, onAttempts, override) {
+      const useThinking = override?.thinking ?? config.thinking ?? true;
+      const depth = override?.effort ?? config.effort;
+      const { system, messages: wireMessages, tools: wireTools } = anthropicWire(messages, tools, history);
+      const budget = Math.min(maxOutputTokens - 1, { low: 1024, high: 16_384, max: 32_768 }[depth ?? 'high']);
+      const thinking = useThinking && budget >= 1024 ? { type: 'enabled', budget_tokens: budget } : undefined;
       const body = {
         model, ...(system ? { system } : {}), messages: wireMessages, ...(wireTools ? { tools: wireTools } : {}),
-        max_tokens: maxOutputTokens, ...(config.thinking === false ? { temperature: 0 } : {}),
+        max_tokens: maxOutputTokens, thinking, ...(!useThinking ? { temperature: 0 } : {}),
       };
       const { rawBody, attempt } = await postWithRetry({
         limiter, endpoint, headers, body, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, onAttempts,
@@ -218,10 +173,12 @@ export function anthropicClient(config: ClientConfig): ModelClient {
         usage.completionTokens = reported.output_tokens;
       }
       applyBilling(usage, config.prices, model, 'USD');
-      return { stopReason, usage, message: {
+      const message: CanonicalMessage = {
         role: 'assistant', content: texts.length ? texts.join('\n') : null,
         reasoningContent: thinkings.length ? thinkings.join('\n') : undefined, ...(toolCalls.length ? { toolCalls } : {}),
-      } };
+      };
+      if (thinking) history.set(message, content.filter(b => (b.type === 'thinking' && b.signature) || b.type === 'redacted_thinking'));
+      return { stopReason, usage, message };
     },
   };
 }

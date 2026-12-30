@@ -53,17 +53,17 @@ function history(t: TestContext, head: Snapshot, base: Snapshot = {}) {
   return { ...repo, run, dir };
 }
 
-test('R01: only the first 50 blockers reach the model, every overflow ID stays unverified and in focus', async t => {
+test('R01: only the first 200 blockers reach the model, every overflow ID stays unverified and in focus', async t => {
   const active = 'active.ts', pending = 'pending.ts';
-  const before = { [active]: 'return rows[0].id;\n'.repeat(50), [pending]: 'return rows[0].id;\n'.repeat(50), 'data.ts': '// unchanged\n'.repeat(8000) };
+  const before = { [active]: 'return rows[0].id;\n'.repeat(200), [pending]: 'return rows[0].id;\n'.repeat(200), 'data.ts': '// unchanged\n'.repeat(8000) };
   const repo = history(t, before);
-  const next = repo.storeSnapshot({ ...before, [active]: 'return rows[0]?.id;\n'.repeat(50) }, 'guard first 50', [repo.head]);
-  const findings = Array.from({ length: 100 }, (_, i): Finding => {
-    const item = { ...draft(i < 50 ? active : pending, i % 50 + 1), symbolOrKey: 'rows' + i };
+  const next = repo.storeSnapshot({ ...before, [active]: 'return rows[0]?.id;\n'.repeat(200) }, 'guard first 200', [repo.head]);
+  const findings = Array.from({ length: 250 }, (_, i): Finding => {
+    const item = { ...draft(i < 200 ? active : pending, i % 200 + 1), symbolOrKey: 'rows' + i };
     return { ...item, status: 'verified', id: fingerprintId(item) };
   });
   const initial = await repo.run(repo.head, { complete: async () => reply(submit()) });
-  for (const count of [49, 50, 51, 100]) {
+  for (const count of [49, 50, 51, 100, 199, 200, 201, 250]) {
     const prior = { ...initial, exitCode: 1 as const, findings: findings.slice(0, count) };
     const sent: string[] = [];
     const result = await repo.run(next, { complete: async messages => {
@@ -72,13 +72,13 @@ test('R01: only the first 50 blockers reach the model, every overflow ID stays u
       return reply(submit(ids.map(prevId => ({ prevId, status: 'fixed', evidenceIds: ['D1'], note: 'Guard added' }))));
     } }, prior);
     assert.equal(result.reReview?.strategy, 'incremental');
-    assert.deepEqual(sent, prior.findings.slice(0, 50).map(f => f.id));
-    assert.deepEqual(result.reReview.resolutions.map(r => [r.prevId, r.status]), prior.findings.map((f, i) => [f.id, i < 50 ? 'fixed' : 'unverified']));
-    assert.deepEqual([result.status, result.exitCode], count <= 50 ? ['COMPLETE', 0] : ['PARTIAL', 2]);
+    assert.deepEqual(sent, prior.findings.slice(0, 200).map(f => f.id));
+    assert.deepEqual(result.reReview.resolutions.map(r => [r.prevId, r.status]), prior.findings.map((f, i) => [f.id, i < 200 ? 'fixed' : 'unverified']));
+    assert.deepEqual([result.status, result.exitCode], count <= 200 ? ['COMPLETE', 0] : ['PARTIAL', 2]);
     assert.equal(result.coverage.find(f => f.path === 'data.ts')?.carriedOver, true);
-    if (count > 50) {
+    if (count > 200) {
       assert(result.coverage.some(f => f.path === pending && f.status === 'checked' && !f.carriedOver));
-      assert(result.limitations.some(note => note.includes('50') && /\p{Script=Han}/u.test(note) && /[a-z]/i.test(note)));
+      assert(result.limitations.some(note => note.includes('200') && /\p{Script=Han}/u.test(note) && /[a-z]/i.test(note)));
     }
   }
 });
@@ -88,7 +88,7 @@ test('R01: an overflow P1 is always reported and blocks only at failOn p1', asyn
   const repo = initializeFixture({ base: {}, head: { [path]: item.triggerAnchor.code } });
   t.after(repo.cleanup);
   const source = await createSource(repo.root, { mode: 'staged' });
-  const findings = Array.from({ length: 51 }, (_, i): Finding => ({ ...item, id: 'prior-' + i, status: 'verified' }));
+  const findings = Array.from({ length: 201 }, (_, i): Finding => ({ ...item, id: 'prior-' + i, status: 'verified' }));
   const previous = join(temp(t), 'previous.json');
   const first = await review(source, { complete: async () => reply(submit()) }, {});
   writeFileSync(previous, serializeReportJson({ ...first, findings }));
@@ -97,8 +97,8 @@ test('R01: an overflow P1 is always reported and blocks only at failOn p1', asyn
   const answer = submit(reReview.priorFindings.map(p => ({ prevId: p.id, status: 'fixed', evidenceIds: ['D1'], note: 'Checked' })));
   for (const failOn of ['p0', 'p1'] as const) {
     const result = await review(source, { complete: async () => reply(answer) }, { reReview, failOn });
-    const last = result.reReview?.resolutions[50];
-    assert.deepEqual([last?.prevId, last?.severity, last?.status], ['prior-50', 'P1', 'unverified']);
+    const last = result.reReview?.resolutions[200];
+    assert.deepEqual([last?.prevId, last?.severity, last?.status], ['prior-200', 'P1', 'unverified']);
     assert.deepEqual([result.status, result.exitCode], failOn === 'p1' ? ['PARTIAL', 2] : ['COMPLETE', 0]);
   }
 });
@@ -144,7 +144,7 @@ test('R02: only a head read near the new end can confirm removal of a missing ta
   const repo = history(t, snapshot(100), snapshot(20));
   const first = await repo.run(repo.head, { complete: async () => reply(submit(undefined, [issue])) });
   assert.equal(first.findings[0].status, 'verified');
-  for (const [count, line, fixed] of [[30, null, false], [30, 1, false], [30, 4, false], [30, 5, true], [30, 30, true], [0, 1, true]] as const) {
+  for (const [count, line, fixed] of [[29, null, false], [65, 1, false], [65, 4, false], [65, 5, true], [65, 65, true], [0, 1, true]] as const) {
     const head = repo.storeSnapshot(snapshot(count), 'remove tail', [repo.head]);
     const probe = line ? call('read_file', { path, side: 'head', startLine: line, endLine: line }) : call('get_diff', { path });
     const answer = submit([{ prevId: first.findings[0].id, status: 'fixed', evidenceIds: [line ? 'R1' : 'D1'], note: 'Tail removed' }]);
@@ -494,9 +494,9 @@ test('R14: SARIF reports unresolved prior blockers once, even without a new find
 
 test('R15: executable bit removal reaches the model with mode evidence and no invented source line', async t => {
   const path = 'run.sh', data = { [path]: '#!/bin/sh\necho ok\n' };
-  const { root, git } = initializeFixture({ base: data, head: data }, temp(t));
+  const { root, git, storeIndex, base } = initializeFixture({ base: data, head: data }, temp(t));
   git(['update-index', '--chmod=+x', path]);
-  git(['-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'make executable']);
+  git(['update-ref', 'HEAD', storeIndex('make executable', [base])]);
   git(['update-index', '--chmod=-x', path]);
   const source = await createSource(root, { mode: 'staged' });
   const [file] = await source.diff();
@@ -829,7 +829,7 @@ for (const status of ['still_open', 'worsened'] as const) test(`R21: explicit ro
 test('R21: overflow and unpaired resolutions use the requested language in the same review', async t => {
   const issue = draft('app.ts'), repo = history(t, { 'app.ts': issue.triggerAnchor.code });
   const source = await createSource(repo.root, { mode: 'range', base: repo.base, head: repo.head });
-  const findings = Array.from({ length: 51 }, (_, i): Finding => ({ ...issue, id: 'prior-' + i, status: 'verified' }));
+  const findings = Array.from({ length: 201 }, (_, i): Finding => ({ ...issue, id: 'prior-' + i, status: 'verified' }));
   const first = await repo.run(repo.head, cleanModel);
   const file = join(repo.dir, 'mixed.json');
   writeFileSync(file, serializeReportJson({ ...first, findings, exitCode: 1, reReview: {
@@ -844,8 +844,8 @@ test('R21: overflow and unpaired resolutions use the requested language in the s
     const result = await review(source, { complete: async () => reply(answer) }, { reReview, lang });
     assert.deepEqual([result.status, result.exitCode], ['PARTIAL', 2]);
     const pending = result.reReview!.resolutions.filter(r => r.status === 'unverified');
-    assert.deepEqual(pending.map(r => r.prevId).sort(), ['orphan', 'prior-50']);
-    assert(result.limitations.some(note => note.includes('50')));
+    assert.deepEqual(pending.map(r => r.prevId).sort(), ['orphan', 'prior-200']);
+    assert(result.limitations.some(note => note.includes('200')));
     if (lang === 'en') {
       for (const note of [...result.limitations, ...pending.map(r => r.note)]) {
         assert.match(note, /[a-z]/i);

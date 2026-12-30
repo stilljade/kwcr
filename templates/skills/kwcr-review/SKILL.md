@@ -12,7 +12,8 @@ Use this skill when code has just been edited, before a commit or merge request,
 - After edits, before committing: `kwcr check --working --json`
 - Staged changes only before committing: `kwcr check --staged --json`
 - Before opening a merge request: `kwcr check --range <base>..HEAD --json`
-- After fixes, run `kwcr check --range <base>..HEAD --previous auto --json`. Schema 1.3 adds optional `meta` and `reReview`. Use `--previous <file|auto>` for a trusted report or archive discovery. Never combine it with `--baseline`. Check `reReview.resolutions` for open or worsened blockers even when `findings` is empty. Unverified blockers force an incomplete result.
+- After fixes, run `kwcr check --range <base>..HEAD --previous auto --json`. Use `--previous <file|auto>` for a trusted report or archive discovery. Never combine it with `--baseline`. Check `reReview.resolutions` for open or worsened blockers even when `findings` is empty. Unverified blockers force an incomplete result.
+- Schema 1.4 supports optional `meta` and `reReview`. If a retry or interruption leaves `usage.unknownBilling` true, treat `usage.knownCostCny` or `usage.knownCostUsd`, when present, as a single-currency lower bound.
 
 ## Required behavior
 
@@ -20,7 +21,7 @@ Use this skill when code has just been edited, before a commit or merge request,
 2. Set the command timeout to at least 180 seconds; reviews typically take 30–120 seconds.
 3. Check that `schemaVersion` starts with major version `1` before using the JSON, and ignore unknown fields.
 4. Keep `DEEPSEEK_API_KEY` (or `KWCR_PROVIDER` + `KWCR_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`) in the environment. Never commit it to the repository or print it in logs.
-5. Optional flags: `--config FILE` (safe `base` `.kwcr.json` auto-discovery), `--baseline FILE` (never suppresses `secret_leak`), `--diagnostics FILE`, `--sarif` (exclusive with `--json`), `--no-shard`, and `--max-steps` / `--max-tokens` / `--max-duration`.
+5. Optional flags: `--config FILE` (safe `base` `.kwcr.json` auto-discovery), `--baseline FILE` (never suppresses `secret_leak`), `--diagnostics FILE`, `--sarif` (exclusive with `--json`), `--deep` to bypass fast screening, `--resume` to reuse completed units for the same interrupted review, `--no-shard`, and `--max-steps` / `--max-tokens` / `--max-duration`.
 6. After at most 3 re-review rounds for the same fix set, if exit code is still `1`, stop and leave the remaining findings for the user to decide.
 
 ## Exit code actions

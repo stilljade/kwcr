@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import type { CanonicalMessage, ModelClient, Usage } from '../types.js';
+import type { CanonicalMessage, ModelClient, ModelOverride, Usage } from '../types.js';
 import { displayText, redactPayload, sanitizeOutbound } from '../security/guard.js';
 import { within } from '../review/protocol.js';
 import { ModelError, retryDelay, createRateLimiter } from './errors.js';
@@ -17,15 +17,14 @@ const defaultPrices: Prices = {
   'deepseek-v4-pro': { hit: 0.30, miss: 9.00, output: 27.00 },
 };
 export type ProviderName = 'deepseek' | 'openai' | 'anthropic';
-export type ClientConfig = {
-  provider?: ProviderName; apiKey: string; model?: string; baseUrl?: string; thinking?: boolean;
-  effort?: 'low' | 'high' | 'max'; prices?: Prices; fetchImpl?: typeof fetch; timeoutMs?: number; maxResponseBytes?: number;
+export type ClientConfig = ModelOverride & {
+  provider?: ProviderName; apiKey: string; model?: string; baseUrl?: string;
+  prices?: Prices; fetchImpl?: typeof fetch; timeoutMs?: number; idleTimeoutMs?: number; maxResponseBytes?: number;
 };
-type Config = ClientConfig;
 const count = z.int().nonnegative();
 const finish = z.enum(['stop', 'tool_calls', 'length', 'content_filter', 'insufficient_system_resource', 'aborted']);
 const responseSchema = z.object({
-  choices: z.tuple([z.object({
+  choices: z.array(z.object({
     finish_reason: finish,
     message: z.object({
       role: z.literal('assistant').optional(),
@@ -36,7 +35,7 @@ const responseSchema = z.object({
         function: z.object({ name: z.string().min(1), arguments: z.string() }),
       })).nullish(),
     }),
-  })]),
+  })).min(1),
   usage: z.object({
     prompt_tokens: count, prompt_cache_hit_tokens: count.optional(), prompt_cache_miss_tokens: count.optional(),
     completion_tokens: count, completion_tokens_details: z.object({ reasoning_tokens: count.optional() }).nullish(),
@@ -50,14 +49,20 @@ export function emptyUsage(): Usage {
 
 export function applyBilling(usage: Usage, prices: Prices | undefined, model: string, defaultCurrency: BillingCurrency): void {
   const price = prices && Object.hasOwn(prices, model) ? prices[model] : undefined;
-  usage.unknownBilling ||= !price || usage.requests > 1 || usage.reasoningTokens > usage.completionTokens
+  usage.unknownBilling ||= !price || usage.reasoningTokens > usage.completionTokens
     || usage.cacheHitTokens + usage.cacheMissTokens !== usage.promptTokens;
   usage.estimatedCostCny = usage.estimatedCostUsd = null;
+  delete usage.knownCostCny;
+  delete usage.knownCostUsd;
   if (usage.unknownBilling || !price) return;
   const cost = (usage.cacheHitTokens * price.hit + usage.cacheMissTokens * price.miss
     + usage.completionTokens * price.output) / 1_000_000;
-  if ((price.currency ?? defaultCurrency) === 'CNY') usage.estimatedCostCny = cost;
-  else usage.estimatedCostUsd = cost;
+  const cny = (price.currency ?? defaultCurrency) === 'CNY';
+  // A retry makes the total ambiguous, but the final successful attempt is still priced.
+  if (usage.requests > 1) {
+    usage.unknownBilling = true;
+    usage[cny ? 'knownCostCny' : 'knownCostUsd'] = cost;
+  } else usage[cny ? 'estimatedCostCny' : 'estimatedCostUsd'] = cost;
 }
 
 function wire(message: CanonicalMessage) {
@@ -79,36 +84,177 @@ export function cleanOutbound<T>(value: T): T {
   return value;
 }
 
-export async function readJsonBody(response: Response, requestSignal: AbortSignal, attempt: number, maxBytes: number): Promise<unknown> {
+const oversized = (attempt: number) => new ModelError('Model response exceeded size limit', attempt);
+
+async function* chunks(response: Response, signal: AbortSignal, attempt: number, maxBytes: number, idleMs?: number) {
   const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new ModelError('Model response exceeded size limit', attempt, false);
+  if (declared > maxBytes) {
+    void response.body?.cancel().catch(() => {});
+    throw oversized(attempt);
   }
-  if (!response.body) return null;
+  if (!response.body) return;
   const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
+  const idle = new AbortController();
+  const timer = idleMs === undefined ? undefined : setTimeout(() => idle.abort(), idleMs);
+  const readSignal = timer ? AbortSignal.any([signal, idle.signal]) : signal;
   let total = 0;
   try {
     for (;;) {
-      const { done, value } = await within(reader.read(), requestSignal);
+      const { done, value } = await within(reader.read(), readSignal);
       if (done) break;
+      if (!value.byteLength) continue;
+      timer?.refresh();
       total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new ModelError('Model response exceeded size limit', attempt, false);
-      }
-      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      if (total > maxBytes) throw oversized(attempt);
+      yield value;
     }
-    return JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+    if (total < declared && !response.headers.has('content-encoding')) throw new ModelError('Model stream interrupted', attempt, true);
   } catch (error) {
-    if (error instanceof ModelError || requestSignal.aborted) throw error;
-    return null;
+    if (error instanceof ModelError || signal.aborted) throw error;
+    throw new ModelError('Model stream interrupted', attempt, true);
   } finally {
-    if (requestSignal.aborted) void reader.cancel().catch(() => undefined);
+    clearTimeout(timer);
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
+
+function parseJson(text: string, attempt: number, malformed = 'Malformed JSON response'): unknown {
+  let value: unknown;
+  try { value = JSON.parse(text); }
+  catch { throw new ModelError(malformed, attempt, true); }
+  if (value === null) throw new ModelError('Invalid model response schema', attempt);
+  return value;
+}
+
+export async function readJsonBody(response: Response, signal: AbortSignal, attempt: number, maxBytes: number): Promise<unknown> {
+  const buffers: Uint8Array[] = [];
+  for await (const chunk of chunks(response, signal, attempt, maxBytes)) buffers.push(chunk);
+  return parseJson(Buffer.concat(buffers).toString('utf8'), attempt);
+}
+
+const streamFrame = z.object({
+  choices: z.array(z.object({
+    index: count.optional(), finish_reason: finish.nullish(),
+    delta: z.object({
+      role: z.literal('assistant').optional(), content: z.string().nullish(), reasoning_content: z.string().nullish(),
+      tool_calls: z.array(z.object({
+        index: count, id: z.string().nullish(), type: z.literal('function').nullish(),
+        function: z.object({ name: z.string().nullish(), arguments: z.string().nullish() }).nullish(),
+      })).nullish(),
+    }).nullish(),
+  })).optional(),
+  usage: responseSchema.shape.usage,
+});
+
+async function* sseEvents(stream: AsyncIterable<Uint8Array>) {
+  const decoder = new TextDecoder();
+  let partial = '', previousCR = false;
+  const data: string[] = [];
+  for await (const chunk of stream) {
+    const text = decoder.decode(chunk, { stream: true });
+    if (!text) continue;
+    const lines = (previousCR && text.startsWith('\n') ? text.slice(1) : text).split(/\r\n|[\r\n]/);
+    previousCR = text.endsWith('\r');
+    lines[0] = partial + lines[0];
+    partial = lines.pop()!;
+    for (const line of lines) {
+      if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+      else if (!line && data.length) {
+        yield data.join('\n').trim();
+        data.length = 0;
+      }
+    }
+  }
+  if (partial.startsWith('data:')) data.push(partial.slice(5));
+  if (data.length) yield data.join('\n').trim();
+}
+
+async function readStream(response: Response, signal: AbortSignal, attempt: number, maxBytes: number, idleMs: number) {
+  // SSE repeats metadata per token. Bound the wire separately and charge only appended UTF-8 text.
+  const wireLimit = maxBytes * 32;
+  let payloadBytes = 0;
+  const append = (current: string, fragment?: string | null) => {
+    if (!fragment) return current;
+    payloadBytes += Buffer.byteLength(fragment);
+    if (payloadBytes > maxBytes) throw oversized(attempt);
+    return current + fragment;
+  };
+  const calls = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
+  let content: string | null = null, reasoning: string | undefined;
+  let reason: z.infer<typeof finish> | undefined, usage: z.infer<typeof streamFrame>['usage'];
+  for await (const event of sseEvents(chunks(response, signal, attempt, wireLimit, idleMs))) {
+    if (!event) continue;
+    if (event === '[DONE]') {
+      if (!reason) break;
+      const tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call);
+      const message = { content, reasoning_content: reasoning, tool_calls: calls.size ? tool_calls : undefined };
+      return { choices: [{ finish_reason: reason, message }], usage };
+    }
+    const frame = streamFrame.safeParse(parseJson(event, attempt, 'Model stream interrupted'));
+    if (!frame.success) throw new ModelError('Invalid model response schema', attempt);
+    usage = frame.data.usage ?? usage;
+    const choice = frame.data.choices?.find(item => !item.index);
+    if (!choice) continue;
+    reason = choice.finish_reason ?? reason;
+    const { delta } = choice;
+    if (delta?.content != null) content = append(content ?? '', delta.content);
+    if (delta?.reasoning_content != null) reasoning = append(reasoning ?? '', delta.reasoning_content);
+    for (const part of delta?.tool_calls ?? []) {
+      const call = calls.get(part.index) ?? { id: '', type: 'function', function: { name: '', arguments: '' } };
+      call.id = append(call.id, part.id);
+      call.function.name = append(call.function.name, part.function?.name);
+      call.function.arguments = append(call.function.arguments, part.function?.arguments);
+      calls.set(part.index, call);
+    }
+  }
+  throw new ModelError('Model stream interrupted', attempt, true);
+}
+
+export async function postWithRetry(options: {
+  limiter: ReturnType<typeof createRateLimiter>; onAttempts?: (sent: number) => void;
+  endpoint: URL; headers: Record<string, string>; body: unknown; apiKey: string;
+  fetchImpl: typeof fetch; timeoutMs?: number; maxBytes: number; signal: AbortSignal; maxAttempts: number; idleTimeoutMs?: number;
+}) {
+  const { limiter, endpoint, headers, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, idleTimeoutMs } = options;
+  options.onAttempts?.(0);
+  const body = JSON.stringify(redactPayload(cleanOutbound(options.body), [apiKey]));
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    signal.throwIfAborted();
+    await limiter.wait(signal, attempt - 1);
+    signal.throwIfAborted();
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), timeoutMs ?? 600_000);
+    const requestSignal = AbortSignal.any([signal, timeout.signal]);
+    let wait = Math.min(120_000, retryDelay(null, attempt));
+    try {
+      options.onAttempts?.(attempt);
+      const response = await within(fetchImpl(endpoint, { method: 'POST', redirect: 'error', signal: requestSignal, headers, body }), requestSignal);
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
+        const { status } = response, header = response.headers.get('retry-after');
+        wait = status === 429 ? limiter.backoff(header, attempt) : retryDelay(header, attempt);
+        throw new ModelError(`Model HTTP ${status}`, attempt, status === 429 || status >= 500);
+      }
+      if (idleTimeoutMs !== undefined && /text\/event-stream/i.test(response.headers.get('content-type') ?? '')) {
+        // The idle watchdog takes over for SSE unless the caller set an explicit request deadline.
+        if (timeoutMs === undefined) clearTimeout(timer);
+        return { rawBody: await readStream(response, requestSignal, attempt, maxBytes, idleTimeoutMs), attempt };
+      }
+      return { rawBody: await readJsonBody(response, requestSignal, attempt, maxBytes), attempt };
+    } catch (error) {
+      if (signal.aborted) throw new ModelError('Model request interrupted', attempt, true);
+      const failure = error instanceof ModelError ? error
+        : new ModelError(timeout.signal.aborted ? 'Model request timed out' : 'Model network failure', attempt, true);
+      if (!failure.retryable || attempt === maxAttempts || wait > 120_000) throw failure;
+    } finally {
+      clearTimeout(timer);
+    }
+    try { await delay(wait, undefined, { signal }); } catch { throw new ModelError('Model retry interrupted', attempt, true); }
+  }
+  throw new ModelError('Model attempts exhausted', maxAttempts, true);
+}
+
 export function isLoopbackEndpoint(endpoint: URL): boolean {
   return ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname);
 }
@@ -132,7 +278,7 @@ const balanceSchema = z.object({
 });
 
 export async function fetchBalance(
-  config: Pick<ClientConfig, 'provider' | 'apiKey' | 'baseUrl' | 'fetchImpl'>, signal?: AbortSignal, timeoutMs = 3000,
+  config: Pick<ClientConfig, 'provider' | 'apiKey' | 'baseUrl' | 'fetchImpl'>, signal?: AbortSignal, timeoutMs = 5_000,
 ): Promise<BalanceInfo | undefined> {
   if (config.provider && config.provider !== 'deepseek') return undefined;
   if (!config.apiKey.trim()) return;
@@ -183,106 +329,52 @@ export async function fetchBalance(
   }
 }
 
-export function deepseek(config: Config): ModelClient {
+export function deepseek(config: ClientConfig): ModelClient {
   const limiter = createRateLimiter();
   const fetchImpl = config.fetchImpl ?? fetch;
   const model = config.model ?? 'deepseek-flash';
-  const thinking = config.thinking ?? true;
-  const timeoutMs = config.timeoutMs ?? 150_000;
+  const timeoutMs = config.timeoutMs;
   const maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
   if (!config.apiKey.trim() || !model.trim()) throw new Error('Missing API key or model');
   const endpoint = safeEndpoint(config.baseUrl);
   const prices = config.prices ?? (endpoint.origin === 'https://api.deepseek.com' ? defaultPrices : undefined);
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/, '').replace(/\/+$/, '') + '/chat/completions';
   return {
-    async complete(messages, tools, signal, maxOutputTokens, maxAttempts = 3, onAttempts) {
-      onAttempts?.(0);
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        signal.throwIfAborted();
-        await limiter.wait(signal, attempt - 1);
-        signal.throwIfAborted();
-        const attemptTimeout = AbortSignal.timeout(timeoutMs);
-        const requestSignal = AbortSignal.any([signal, attemptTimeout]);
-        const body = {
-          model, messages: messages.map(wire), tools, stream: false, max_tokens: maxOutputTokens,
-          thinking: { type: thinking ? 'enabled' : 'disabled' },
-          reasoning_effort: thinking ? (config.effort ?? 'high') : undefined,
-          temperature: thinking ? undefined : 0,
-        };
-        let response: Response | undefined;
-        try {
-          onAttempts?.(attempt);
-          response = await fetchImpl(endpoint, {
-            method: 'POST', redirect: 'error', signal: requestSignal,
-            headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
-            body: JSON.stringify(redactPayload(cleanOutbound(body), [config.apiKey])),
-          });
-        } catch (error) {
-          if (error instanceof ModelError) throw error;
-          if (signal.aborted || attempt === maxAttempts) {
-            const reason = signal.aborted ? 'Model request interrupted'
-              : attemptTimeout.aborted ? 'Model request timed out' : 'Model network failure';
-            throw new ModelError(reason, attempt, true);
-          }
-        }
-        if (!response?.ok) {
-          const status = response?.status;
-          await response?.body?.cancel().catch(() => undefined);
-          const header = response?.headers.get('retry-after') ?? null;
-          const wait = status === 429 ? limiter.backoff(header, attempt) : retryDelay(header, attempt);
-          const retryable = status === undefined || status === 429 || status >= 500;
-          if (!retryable || attempt === maxAttempts || wait > 30_000) {
-            const reason = status ? `Model HTTP ${status}` : attemptTimeout.aborted ? 'Model request timed out' : 'Model network failure';
-            throw new ModelError(reason, attempt, retryable);
-          }
-          try {
-            await delay(wait, undefined, { signal });
-          } catch {
-            throw new ModelError('Model retry interrupted', attempt);
-          }
-          continue;
-        }
-
-        let rawBody: unknown;
-        try {
-          rawBody = await readJsonBody(response, requestSignal, attempt, maxBytes);
-        } catch (error) {
-          if (error instanceof ModelError) throw error;
-          if (signal.aborted || attempt === maxAttempts) {
-            throw new ModelError(signal.aborted ? 'Model request interrupted' : 'Model request timed out', attempt, true);
-          }
-          try {
-            await delay(retryDelay(null, attempt), undefined, { signal });
-          } catch {
-            throw new ModelError('Model retry interrupted', attempt);
-          }
-          continue;
-        }
-        const parsed = responseSchema.safeParse(rawBody);
-        if (!parsed.success) throw new ModelError('Invalid model response schema', attempt);
-        const { choices: [{ finish_reason: stopReason, message }], usage: reported } = parsed.data;
-        if (thinking && tools.length && message.reasoning_content == null && ['tool_calls', 'stop'].includes(stopReason)) {
-          throw new ModelError('Missing assistant reasoning content', attempt);
-        }
-        const usage = emptyUsage();
-        usage.requests = attempt;
-        usage.unknownBilling = !reported;
-        if (reported) {
-          usage.promptTokens = reported.prompt_tokens;
-          usage.cacheHitTokens = reported.prompt_cache_hit_tokens ?? 0;
-          usage.cacheMissTokens = reported.prompt_cache_miss_tokens ?? 0;
-          usage.completionTokens = reported.completion_tokens;
-          usage.reasoningTokens = reported.completion_tokens_details?.reasoning_tokens ?? 0;
-          usage.unknownBilling = reported.prompt_cache_hit_tokens === undefined || reported.prompt_cache_miss_tokens === undefined;
-        }
-        applyBilling(usage, prices, model, 'CNY');
-        return { stopReason, usage, message: {
-          role: 'assistant', content: message.content ?? null, reasoningContent: message.reasoning_content ?? undefined,
-          toolCalls: message.tool_calls?.map(call =>
-            ({ id: call.id, name: call.function.name, arguments: call.function.arguments })),
-        } };
+    async complete(messages, tools, signal, maxOutputTokens, maxAttempts = 5, onAttempts, override) {
+      const useThinking = override?.thinking ?? config.thinking ?? true;
+      const body = {
+        model, messages: messages.map(wire), tools, stream: true, stream_options: { include_usage: true }, max_tokens: maxOutputTokens,
+        thinking: { type: useThinking ? 'enabled' : 'disabled' },
+        reasoning_effort: useThinking ? (override?.effort ?? config.effort ?? 'high') : undefined,
+        temperature: useThinking ? undefined : 0,
+      };
+      const { rawBody, attempt } = await postWithRetry({
+        limiter, endpoint, body, apiKey: config.apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, onAttempts,
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` }, idleTimeoutMs: config.idleTimeoutMs ?? 180_000,
+      });
+      const parsed = responseSchema.safeParse(rawBody);
+      if (!parsed.success) throw new ModelError('Invalid model response schema', attempt);
+      const { choices: [{ finish_reason: stopReason, message }], usage: reported } = parsed.data;
+      if (useThinking && tools.length && message.reasoning_content == null && ['tool_calls', 'stop'].includes(stopReason)) {
+        throw new ModelError('Missing assistant reasoning content', attempt);
       }
-      throw new ModelError('Model attempts exhausted', maxAttempts, true);
+      const usage = emptyUsage();
+      usage.requests = attempt;
+      usage.unknownBilling = !reported;
+      if (reported) {
+        usage.promptTokens = reported.prompt_tokens;
+        usage.cacheHitTokens = reported.prompt_cache_hit_tokens ?? 0;
+        usage.cacheMissTokens = reported.prompt_cache_miss_tokens ?? 0;
+        usage.completionTokens = reported.completion_tokens;
+        usage.reasoningTokens = reported.completion_tokens_details?.reasoning_tokens ?? 0;
+        usage.unknownBilling = reported.prompt_cache_hit_tokens === undefined || reported.prompt_cache_miss_tokens === undefined;
+      }
+      applyBilling(usage, prices, model, 'CNY');
+      return { stopReason, usage, message: {
+        role: 'assistant', content: message.content ?? null, reasoningContent: message.reasoning_content ?? undefined,
+        toolCalls: message.tool_calls?.map(call =>
+          ({ id: call.id, name: call.function.name, arguments: call.function.arguments })),
+      } };
     },
   };
 }

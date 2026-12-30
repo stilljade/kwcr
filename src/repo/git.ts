@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 
-export const gitLimit = 2 * 1024 * 1024;
+export const gitLimit = 4 * 1024 * 1024;
 export const inventoryLimit = 32 * 1024 * 1024;
 export type GitOptions = { maxBuffer?: number; timeout?: number; input?: string };
 const queue = new Set<() => void>();
@@ -44,7 +44,7 @@ const prefix = [
   '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', '-c', `core.hooksPath=${nullPath}`,
   '-c', 'core.checkStat=default', '-c', 'core.trustctime=true', '-c', 'core.ignoreStat=false',
   '-c', 'diff.suppressBlankEmpty=false', '-c', 'diff.autoRefreshIndex=false',
-  '-c', 'protocol.file.allow=never', '-c', `core.excludesFile=${nullPath}`, '-c', 'diff.renameLimit=1000',
+  '-c', 'protocol.file.allow=never', '-c', `core.excludesFile=${nullPath}`, '-c', 'diff.renameLimit=5000',
 ];
 export const gitDiff = [
   'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', '-M', '-C', ...gitOrderArgs,
@@ -74,7 +74,7 @@ export async function gitBytes(
   await acquireGitSlot(signal);
   try {
     signal?.throwIfAborted();
-    const { maxBuffer = gitLimit, timeout = 5000, input } = options;
+    const { maxBuffer = gitLimit, timeout = 30_000, input } = options;
     return await new Promise<Buffer>((resolve, reject) => {
       const child = execFile('git', [...prefix, ...command], {
         cwd: root, env: gitEnvironment(), timeout, maxBuffer, encoding: 'buffer',

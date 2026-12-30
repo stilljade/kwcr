@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="768" viewBox="0 0 1280 768" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+<title id="title">KWCR V2 审查流程</title>
+<desc id="desc">四车道分流，共享预算并原子保存进度。五个只读工具提供证据，核验后输出 CI 结论。</desc>
+<defs>
+<linearGradient id="tint0"><stop stop-color="#38BDF8" stop-opacity=".03"/><stop offset="1" stop-color="#38BDF8" stop-opacity="0"/></linearGradient>
+<linearGradient id="tint1"><stop stop-color="#2DD4BF" stop-opacity=".03"/><stop offset="1" stop-color="#2DD4BF" stop-opacity="0"/></linearGradient>
+<linearGradient id="tint2"><stop stop-color="#F59E0B" stop-opacity=".03"/><stop offset="1" stop-color="#F59E0B" stop-opacity="0"/></linearGradient>
+<linearGradient id="tint3"><stop stop-color="#F87171" stop-opacity=".03"/><stop offset="1" stop-color="#F87171" stop-opacity="0"/></linearGradient>
+</defs>
+<rect x=".5" y=".5" width="1279" height="767" rx="20" fill="#0D1117" stroke="#21262D"/>
+<path fill="#111821" d="M1 679h1278v69q0 19-19 19H20q-19 0-19-19z"/>
+<path stroke="#334050" d="M1 679.5h1278"/>
+<g transform="translate(0 69)">
+<rect x="16" y="-53" width="535" height="106" rx="14" fill="url(#tint0)"/>
+<path d="M145 54.5h1097" stroke="#21262D"/>
+<path d="M96 31v41m-5-5 5 5 5-5" fill="none" stroke="#546172" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M550.5-30v60" stroke="#26303E"/>
+<text x="41" y="7" font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" font-weight="500" fill="#38BDF8" text-anchor="middle">01</text>
+<rect x="68" y="-28" width="56" height="56" rx="15" fill="#38BDF8" fill-opacity=".07" stroke="#38BDF8" stroke-opacity=".34"/>
+<g transform="translate(96 0)" stroke="#38BDF8" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M-10 -7v14m4 4c10 0 16-6 16-16"/><circle cx="-10" cy="-11" r="4"/><circle cx="-10" cy="11" r="4"/><circle cx="10" cy="-9" r="4"/></g>
+<text x="150" y="-5" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="26" font-weight="700" fill="#F0F6FC" text-anchor="start">只读 Git 快照</text>
+<text x="150" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#38BDF8" text-anchor="start">只读 Git 与内存工作区差异</text>
+<text x="581" y="-6" font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="21" font-weight="400" fill="#DFE7F0" text-anchor="start">working / staged / commit / range</text>
+<text x="581" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#ACBACB" text-anchor="start">禁用可选锁、Git 钩子、外部 diff 和 textconv</text>
+</g>
+<g transform="translate(0 177)">
+<rect x="16" y="-53" width="535" height="106" rx="14" fill="url(#tint0)"/>
+<path d="M145 54.5h1097" stroke="#21262D"/>
+<path d="M96 31v41m-5-5 5 5 5-5" fill="none" stroke="#546172" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M550.5-30v60" stroke="#26303E"/>
+<text x="41" y="7" font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" font-weight="500" fill="#38BDF8" text-anchor="middle">02</text>
+<rect x="68" y="-28" width="56" height="56" rx="15" fill="#38BDF8" fill-opacity=".07" stroke="#38BDF8" stroke-opacity=".34"/>
+<g transform="translate(96 0)" stroke="#38BDF8" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M-15-13h30L4-2v4l-8 4v-8zM0 9v6m-7-4-4 4m18-4 4 4"/></g>
+<text x="150" y="-5" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="26" font-weight="700" fill="#F0F6FC" text-anchor="start">四车道审查</text>
+<text x="150" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#38BDF8" text-anchor="start">按风险和变更规模分流</text>
+<text x="583" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="700" fill="#38BDF8">0</text>
+<text x="606" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" fill="#DFE7F0">本地检查</text>
+<text x="763" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="700" fill="#2DD4BF">1</text>
+<text x="786" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" fill="#DFE7F0">快速批筛</text>
+<text x="943" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="700" fill="#F59E0B">2</text>
+<text x="966" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" fill="#DFE7F0">轻片单轮</text>
+<text x="1123" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="700" fill="#F87171">3</text>
+<text x="1146" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" fill="#DFE7F0">多轮深审</text>
+<text x="581" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#ACBACB" text-anchor="start">本地检查密钥和删除引用，高风险代码进入深审</text>
+</g>
+<g transform="translate(0 285)">
+<rect x="16" y="-53" width="535" height="106" rx="14" fill="url(#tint1)"/>
+<path d="M145 54.5h1097" stroke="#21262D"/>
+<path d="M96 31v41m-5-5 5 5 5-5" fill="none" stroke="#546172" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M550.5-30v60" stroke="#26303E"/>
+<text x="41" y="7" font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" font-weight="500" fill="#2DD4BF" text-anchor="middle">03</text>
+<rect x="68" y="-28" width="56" height="56" rx="15" fill="#2DD4BF" fill-opacity=".07" stroke="#2DD4BF" stroke-opacity=".34"/>
+<g transform="translate(96 0)" stroke="#2DD4BF" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M-12-8a15 15 0 1 1-2 13M-14-15v9h9M0-8v9l6 4"/></g>
+<text x="150" y="-5" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="26" font-weight="700" fill="#F0F6FC" text-anchor="start">预算与断点续跑</text>
+<text x="150" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#2DD4BF" text-anchor="start">单循环 600K · 重型分片 800K</text>
+<text x="581" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#DFE7F0" text-anchor="start">--max-tokens 限制所有分片共用的总预算</text>
+<text x="581" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#ACBACB" text-anchor="start">原子写入断点，--resume 复用已冻结的分片计划</text>
+</g>
+<g transform="translate(0 393)">
+<rect x="16" y="-53" width="535" height="106" rx="14" fill="url(#tint2)"/>
+<path d="M145 54.5h1097" stroke="#21262D"/>
+<path d="M96 31v41m-5-5 5 5 5-5" fill="none" stroke="#546172" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M550.5-30v60" stroke="#26303E"/>
+<text x="41" y="7" font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" font-weight="500" fill="#F59E0B" text-anchor="middle">04</text>
+<rect x="68" y="-28" width="56" height="56" rx="15" fill="#F59E0B" fill-opacity=".07" stroke="#F59E0B" stroke-opacity=".34"/>
+<g transform="translate(96 0)" stroke="#F59E0B" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M-9-13h-4a3 3 0 0 0-3 3v20a3 3 0 0 0 3 3h4m18 0h4a3 3 0 0 0 3-3v-20a3 3 0 0 0-3-3H9"/><path d="M0-10Q1-1 10 0 1 1 0 10-1 1-10 0-1-1 0-10z"/></g>
+<text x="150" y="-5" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="26" font-weight="700" fill="#F0F6FC" text-anchor="start">5 个只读工具</text>
+<text x="150" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#F59E0B" text-anchor="start">不能运行 Shell 或编辑文件</text>
+<text x="581" y="-6" font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="21" font-weight="400" fill="#DFE7F0" text-anchor="start">get_diff / read_file / search_code</text>
+<text x="581" y="27" font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="21" font-weight="400" fill="#ACBACB" text-anchor="start">list_files / submit_review</text>
+</g>
+<g transform="translate(0 501)">
+<rect x="16" y="-53" width="535" height="106" rx="14" fill="url(#tint3)"/>
+<path d="M145 54.5h1097" stroke="#21262D"/>
+<path d="M96 31v41m-5-5 5 5 5-5" fill="none" stroke="#546172" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M550.5-30v60" stroke="#26303E"/>
+<text x="41" y="7" font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" font-weight="500" fill="#F87171" text-anchor="middle">05</text>
+<rect x="68" y="-28" width="56" height="56" rx="15" fill="#F87171" fill-opacity=".07" stroke="#F87171" stroke-opacity=".34"/>
+<g transform="translate(96 0)" stroke="#F87171" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M0-16Q7-11 14-10v8q0 11-14 18-14-7-14-18v-8q7-1 14-6zM-6 0l4 4L6-5"/></g>
+<text x="150" y="-5" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="26" font-weight="700" fill="#F0F6FC" text-anchor="start">证据核验</text>
+<text x="150" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#F87171" text-anchor="start">核对触发锚点、影响锚点和证据 ID</text>
+<text x="581" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#DFE7F0" text-anchor="start">核查同目录下的相关方法是否漏改</text>
+<text x="581" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#ACBACB" text-anchor="start">本地检出的 P0 密钥泄露始终阻断放行</text>
+</g>
+<g transform="translate(0 609)">
+<rect x="16" y="-53" width="535" height="106" rx="14" fill="url(#tint1)"/>
+<path d="M550.5-30v60" stroke="#26303E"/>
+<text x="41" y="7" font-family="Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" font-weight="500" fill="#2DD4BF" text-anchor="middle">06</text>
+<rect x="68" y="-28" width="56" height="56" rx="15" fill="#2DD4BF" fill-opacity=".07" stroke="#2DD4BF" stroke-opacity=".34"/>
+<g transform="translate(96 0)" stroke="#2DD4BF" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="m-9-5 5 5-5 5m9 0h8"/></g>
+<text x="150" y="-5" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="26" font-weight="700" fill="#F0F6FC" text-anchor="start">结论与报告</text>
+<text x="150" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#2DD4BF" text-anchor="start">退出码 0 / 1 / 2 / 3</text>
+<text x="581" y="-6" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#DFE7F0" text-anchor="start">终端报告 · JSON Schema 1.4 · SARIF 2.1.0</text>
+<text x="581" y="27" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="21" font-weight="400" fill="#ACBACB" text-anchor="start">只有退出码 0 才通过 CI。分片中断后可用 --resume 续跑。</text>
+</g>
+<g transform="translate(0 723)">
+<g transform="translate(84 0)" stroke="#2DD4BF" stroke-width="2.2" fill="none"><rect x="-10" y="-2" width="20" height="15" rx="3"/><path d="M-6-2v-5a6 6 0 0 1 12 0v5M0 4v4"/></g>
+<circle cx="326.5" cy="0" r="2.8" fill="#6D859B"/>
+<circle cx="614" cy="0" r="2.8" fill="#6D859B"/>
+<circle cx="882.5" cy="0" r="2.8" fill="#6D859B"/>
+<text x="192.5" y="7" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="20" font-weight="700" fill="#DFE7F0" text-anchor="middle">工作区和索引只读</text>
+<text x="470.5" y="7" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="20" font-weight="700" fill="#DFE7F0" text-anchor="middle">无 Shell 或编辑工具</text>
+<text x="748.5" y="7" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="20" font-weight="700" fill="#DFE7F0" text-anchor="middle">运行时仅依赖 zod</text>
+<text x="1072" y="7" font-family="Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="20" font-weight="700" fill="#DFE7F0" text-anchor="middle">47 项离线红蓝对抗不变量测试</text>
+</g>
+</svg>

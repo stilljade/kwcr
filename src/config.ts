@@ -66,7 +66,7 @@ function readConfig(file: string, m: Messages): Entries | undefined {
     for (const raw of readFileSync(fd, 'utf8').split(/\r?\n/)) {
       const row = raw.trim();
       if (!row || row.startsWith('#')) continue;
-      const match = /^((?:DEEPSEEK|KWCR|OPENAI|ANTHROPIC)_[A-Z_]+)\s*=\s*(.*)$/.exec(row);
+      const match = /^([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$/.exec(row);
       if (!match) throw new Error(m.entry);
       if (isKey(match[1])) values[match[1]] = match[2].replace(/^(['"])(.*)\1$/, '$2');
     }
@@ -212,6 +212,11 @@ export function configuredModel(config: ClientConfig): ModelClient {
   let model: ModelClient | undefined;
   const create = () => config.provider === 'openai' ? openaiClient(config)
     : config.provider === 'anthropic' ? anthropicClient(config) : deepseek(config);
-  const configured: ModelClient = { complete: (...args) => (model ??= create()).complete(...args) };
-  return configured;
+  // Share the provider's rate limiter across shards. Overrides belong to individual calls.
+  return {
+    complete(...args) {
+      model ??= create();
+      return model.complete(...args);
+    },
+  };
 }

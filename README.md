@@ -2,27 +2,38 @@
 
 English | [简体中文](README.zh-CN.md)
 
-[GitHub](https://github.com/stilljade/kwcr) · `kwcr` v1.0.0 · Node.js ≥20.19.0 · Git ≥2.45 · macOS / Linux / Windows · 1 runtime dependency · [MIT](LICENSE)
+`kwcr` v1.0.0 · Node.js ≥20.19.0 · Git ≥2.45 · macOS / Linux / Windows · 1 runtime dependency · [MIT](LICENSE)
 
 **Review a Git change without touching the worktree or index.** KWCR checks the model’s citations against source lines and tells CI whether the review passed, found a blocker, or couldn’t finish.
 
-DeepSeek (`deepseek-flash`) found this regression in [spring-projects/spring-boot · `95df1894b5`](https://github.com/spring-projects/spring-boot/commit/95df1894b5). The original V8.0 run listed the verified P1 and exited **0** at the default `--fail-on p0`. Here is the same saved report rendered with `--fail-on p1` (exit **1**).
+The first public release, `v1.0.0`, includes the V2 engine for sharding changes and verifying evidence.
+
+![KWCR flags a duplicate charge on checkout retry](docs/assets/kwcr-demo.gif)
+
+[Watch in 1080p](docs/assets/kwcr-demo-1080p.mp4) · The demo and screenshots use synthetic data from the fictional `acme-payments` repository.
+
+---
+
+DeepSeek (`deepseek-flash`) identified a P1 in [spring-projects/spring-boot · `95df1894b5`](https://github.com/spring-projects/spring-boot/commit/95df1894b5). V2 exited **0** at the default `--fail-on p0` threshold. This abbreviated example shows how `--fail-on p1` would block the same change.
 
 ```console
 $ kwcr check --commit 95df1894b5 --fail-on p1 --lang en --no-save
 ✗ Block · Review complete (COMPLETE, exit code 1: Verified blockers at the threshold)
-One regression found in `PropertiesMongoConnectionDetails`: `getOptions()` unconditionally adds an empty entry when no replica set is configured, causing generated MongoDB URIs to contain a dangling `?` or leading `&` before `authSource`. The other refactoring changes in the two modified files are behavior-preserving.
 
 Verified P0/P1 findings: 1
-  [P1] Empty query option added to generated MongoDB connection string (Introduced)
-    Trigger anchor  module/spring-boot-mongodb/src/main/java/org/springframework/boot/mongodb/autoconfigure/PropertiesMongoConnectionDetails.java:111 (head)
-    Impact anchor  module/spring-boot-mongodb/src/main/java/org/springframework/boot/mongodb/autoconfigure/PropertiesMongoConnectionDetails.java:73-78 (head)
-    Regression  The base implementation only added `replicaSet=...` when `StringUtils.hasText(replicaSetName)` was true, so `options.isEmpty()` accurately suppressed the `?` separator when no options were present and prevented a leading `&` before `authSource`. Adding the empty string unconditionally invalidates that guard; consumers such as `StandardMongoClientSettingsBuilderCustomizer` apply the resulting `ConnectionString` directly.
-    Recommendation  Restore the conditional addition of `replicaSet`, or filter empty entries before joining options, so `options` remains empty when neither `replicaSet` nor `authSource` is configured.
+  [P1] getOptions adds an empty query option to standalone MongoDB URIs (Introduced)
+    Trigger anchor  PropertiesMongoConnectionDetails.java:111 (head)
+    Impact anchor  PropertiesMongoConnectionDetails.java:73-77 (head)
+    Change  getOptions adds a query entry even when replicaSetName is empty.
+    Trigger  A standalone MongoDB connection has no replica set name.
+    Impact  The URI ends in ? or starts its query with ?&authSource=.
+    Guard check  The URI builder joins options without filtering empty entries.
+    Regression  The previous code omitted the replica set option when unset.
+    Recommendation  Add the option only when replicaSetName has text.
 
 File coverage  2 files (Reviewed 2)
 
-Reviewed 2/2 files · 60.52s elapsed · Cache hit rate 84.8% · Estimated cost ¥0.1994
+Reviewed 2/2 files · 88.50s elapsed · Cache hit rate 86.8% · Estimated cost ¥0.2397
 ```
 
 `COMPLETE` means the review finished. **Only exit 0 passes.**
@@ -31,17 +42,17 @@ Reviewed 2/2 files · 60.52s elapsed · Cache hit rate 84.8% · Estimated cost �
 
 | Boundary | What to expect |
 | --- | --- |
-| Edit code or mutate Git | Unlike a coding agent with write access, KWCR has read-only access to the worktree and index. It cannot auto-fix PRs or create commits. |
-| Build a repo-wide compiler or LSP semantic graph | Static diff analysis, targeted reads and code searches complement builds, tests and human review. |
-| Replace a full-repo secret scanner | Local checks target changed `checked` files, plus rename and head checks for prior leaks. Unchanged history and unrecognized or split formats can escape detection. |
-| Formally prove bugs | `verified` means source citations, change linkage and required evidence checks passed. Accurate citations can still support a wrong conclusion. |
-| Bundle a web UI, daemon, database or SaaS PR bot | Integrate through the CLI, JSON 1.4, SARIF 2.1.0 or [CI templates](#ci) that require no changes to the review engine. |
+| Edit code or mutate Git | Read-only worktree and index. No PR auto-fixes or commits. |
+| Build a repo-wide compiler or LSP semantic graph | Diff analysis, targeted reads and searches complement builds, tests and human review. |
+| Replace a full-repo secret scanner | Local checks cover changes in `checked` files and newly added private key blocks in otherwise eligible files marked `skipped_sensitive`. Re-review also checks renames and head content for prior leaks. Unchanged history and split or unrecognized formats can escape detection. |
+| Formally prove bugs | `verified` confirms citations, change linkage and required evidence. The conclusion can still be wrong. |
+| Bundle a web UI, daemon, database or SaaS PR bot | Use the CLI, JSON 1.4, SARIF 2.1.0 or [CI templates](#ci) with the same engine. |
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Public cases](#public-cases) · [CI](#ci) · [Agent integration](#agents) · [JSON contract](#json) · [Limitations](#limitations)
 
 ## Quick start
 
-Install Git `>=2.45` (required for `--no-lazy-fetch`) and Node.js `>=20.19.0`. From a Git repository with staged changes, run the following in a POSIX shell. Replace the placeholder using your secret manager.
+Install Git `>=2.45` (for `--no-lazy-fetch`) and Node.js `>=20.19.0`. In a POSIX shell, stage your changes and supply the key via your secret manager.
 
 ```sh
 npm install -g kwcr
@@ -49,13 +60,24 @@ export DEEPSEEK_API_KEY=YOUR_API_KEY
 kwcr check --staged --lang en
 ```
 
-Or skip the global install and run `npx kwcr check --staged --lang en` with the same environment. The npm package ships precompiled `dist/`. For a guided setup, run `kwcr` or `npx kwcr` in a terminal. The Chinese menu lets you select a repository, review working changes, and configure DeepSeek or an OpenAI-compatible endpoint. `kwcr check` defaults to staged changes.
+Or run `npx kwcr check --staged --lang en` with the same key. npm ships a prebuilt `dist/`. Run `kwcr` or `npx kwcr` to select a repo, review working changes or configure DeepSeek or an OpenAI-compatible endpoint. `kwcr check` defaults to staged changes.
 
-Use `--lang en|zh` for reports, `--help`, and validation errors for CLI arguments and configuration files. For example, run `kwcr --help --lang en`. The flag overrides `KWCR_LANG` (default `zh`). The interactive menu remains in Chinese.
+On wide terminals, the dashboard shows five scopes across the top and colored addition and deletion bars under **Changed files**. Smaller windows use a compact layout.
+
+- **← →** or **↑ ↓** switches scopes. **Tab** lists all five choices — Branch, Working tree, Staged, Latest commit and Compare.
+- **Space** previews the changes. Use **↑ ↓** to select a file and **Enter** to expand or collapse its full diff. In the expanded view, **↑ ↓** scrolls and **← →** switches files. **Esc** goes back one level.
+- On the dashboard, press **Enter** to start the selected review. **Esc** stops a running review. Set `KWCR_NO_ANIMATION=1` to disable the startup animation.
+- Press **m** for the model, **t** for thinking effort, **r** to switch repositories or **s** for settings. In Branch, **b** cycles through available bases. **v** reopens the last result when available. **q** quits.
+
+The interface, reports, help and most CLI and configuration messages default to Chinese. Press **l** to switch between English and Chinese immediately and save the choice. A shell setting for `KWCR_LANG` takes precedence. Some low-level Git, policy and conflicting-option errors remain in English.
+
+Run `KWCR_LANG=en kwcr` to open the menu in English. For a single command, `--lang en|zh` overrides `KWCR_LANG`. Try `kwcr --help --lang en`. Check the installed version with `kwcr -v` or `kwcr --version`.
+
+![Choose a review scope and model in the English interactive menu](docs/assets/kwcr-tui-menu-en.png)
 
 ### Providers
 
-DeepSeek defaults to `deepseek-flash` at `https://api.deepseek.com/v1` with thinking enabled and high effort. To switch providers, pick **one** row and set the variables in a clean environment. Use a model and server that support tool calls.
+DeepSeek defaults to `deepseek-flash` at `https://api.deepseek.com/v1` with high-effort thinking. In a clean environment, choose **one** row. Both model and server must support tool calls.
 
 | Service | `KWCR_PROVIDER` | `KWCR_BASE_URL` | `KWCR_MODEL` | Credential |
 | --- | --- | --- | --- | --- |
@@ -65,49 +87,81 @@ DeepSeek defaults to `deepseek-flash` at `https://api.deepseek.com/v1` with thin
 | DeepSeek via Chat Completions | `openai` | `https://api.deepseek.com/v1` | `deepseek-flash` | `KWCR_API_KEY` |
 | Ollama | `openai` | `http://localhost:YOUR_PORT/v1` | `YOUR_MODEL_ID` | Optional on loopback |
 | vLLM | `openai` | `http://127.0.0.1:YOUR_PORT/v1` | `YOUR_MODEL_ID` | Optional on loopback |
-| Anthropic | `anthropic` | `https://api.anthropic.com/v1` | `YOUR_MODEL_ID` | `ANTHROPIC_API_KEY` |
+| Anthropic | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-4-5` | `ANTHROPIC_API_KEY` |
 
-Replace `YOUR_MODEL_ID` with a model your server supports. For a local server, replace `YOUR_PORT` with its listening port. If the server allows keyless access, leave `KWCR_API_KEY` unset in both the environment and the configuration file.
+Set `YOUR_MODEL_ID` and `YOUR_PORT` to match your server. For keyless local access, unset `KWCR_API_KEY` in both the environment and config file.
 
 ```sh
 KWCR_PROVIDER=openai KWCR_BASE_URL=http://localhost:YOUR_PORT/v1 KWCR_MODEL=YOUR_MODEL_ID \
   kwcr check --working --lang en
 ```
 
-- Both the OpenAI-compatible adapter (`openai`, Chat Completions) and the Anthropic adapter (`anthropic`, Messages) allow keyless access only on loopback hosts `localhost`, `127.0.0.1` and `[::1]`. Native DeepSeek always requires a key. Remote endpoints require HTTPS and a key.
+- Only `openai` (Chat Completions) and `anthropic` (Messages) allow keyless access, and only on `localhost`, `127.0.0.1` or `[::1]`. Native DeepSeek requires a key. Remote endpoints require HTTPS and a key.
 - `KWCR_API_KEY` takes priority and goes to the configured endpoint. Vendor keys apply only to the corresponding official origin. Check the destination before changing providers.
-- Set secrets through the environment. Each variable overrides its entry in `~/.kwcr.env` (owner-only `0600` on POSIX). KWCR reads the legacy `~/.kw-review.env` only if the new file is absent. Keep keys out of repositories, prompts and logs.
+- Environment variables override `~/.kwcr.env` (owner-only `0600` on POSIX) per key. KWCR falls back to `~/.kw-review.env` only if the new file is absent. Keep secrets out of repos, prompts and logs.
 - DeepSeek accepts `KWCR_THINKING` (`enabled` / `disabled`) and `KWCR_REASONING_EFFORT` (`low` / `high` / `max`). Fallbacks are `DEEPSEEK_THINKING` and `DEEPSEEK_REASONING_EFFORT`. The native adapter also accepts `DEEPSEEK_MODEL` and `DEEPSEEK_BASE_URL` when their `KWCR_` equivalents are unset. Other adapters handle reasoning settings differently.
 
-All live benchmarks here used only the native DeepSeek adapter (`deepseek-flash`). The OpenAI-compatible and Anthropic adapters passed protocol contract and offline boundary tests. Neither ran in these benchmarks.
+Only native DeepSeek (`deepseek-flash`) ran in the live benchmarks. The OpenAI-compatible and Anthropic adapters passed offline boundary and protocol contract tests.
 
 ## Why KWCR
 
-**Read-only by design.** The model can request diffs, read files, search code and submit a review. It has no shell or edit tool. Git runs with optional locks, hooks, external diff and text conversion disabled. Working changes are compared in memory. Reports and traces live outside the reviewed worktree and Git directories.
+![From a read-only Git diff to a verified report and CI exit code](docs/assets/kwcr-workflow-en.svg)
 
-**Check the evidence.** The [verifier](src/review/verify.ts) checks that the trigger touches the change, both anchors match the cited source and evidence IDs cover them. A model finding needs `introduced` or `worsened` attribution to qualify as `verified`. Security, concurrency, schema and reference checks also need a relevant read or complete search for safeguards. Insufficient evidence leaves a `suspected` lead. A verified citation can still support a mistaken conclusion.
+**Read-only by design.** The 5 review tools are `get_diff`, `read_file`, `search_code`, `list_files` and `submit_review`. The model can inspect a snapshot and submit findings. It has no shell or file editor. Git runs without optional locks, hooks, external diff or text conversion. KWCR compares working changes in memory and keeps reports, traces and checkpoints outside the reviewed worktree and Git directories.
+
+**Check the evidence.** The [verifier](src/review/verify.ts) checks the changed trigger, the impact location and the evidence IDs against the source. A finding can qualify as `verified` if it was introduced or worsened by the change. A missed sibling method can also qualify as `pre_existing` when the trigger includes a new line, both anchors are on the head side in the same directory and a read covers the impact. In one file the two ranges must be disjoint. A search alone cannot establish this exception. Insufficient evidence leaves a `suspected` lead. Correct citations can still support a mistaken conclusion.
 
 **Control what gets reviewed.** The [file classifier](src/repo/diff.ts) recognizes lockfiles across npm, pnpm, Rust, Go, Python, Gradle, Swift and other ecosystems, plus generated files such as protobuf outputs, minified assets and snapshots. Adding a generated header to previously handwritten code alone won’t exempt it.
 
 **Local secret scanning.** KWCR scans added lines in `checked` files, including files carried over during re-review. New credentials matching known vendor formats (`AKIA`, `ghp_`, `sk-`, `AIza`, `glpat-`, `sk_live`, `npm_`, `pypi-AgEI`, `SG.` and others) trigger an unsuppressible P0 `secret_leak` in any reviewed file, including tests. Neither `ignoreIds` nor `--baseline` can silence it. Only the generic high-entropy assignment heuristic has a test exemption. It requires both a test path and an obvious placeholder such as `dummy`, `mock` or `example` in the value.
 
-**Split large changes.** KWCR [plans shards](src/review/shard.ts) by risk and module when the checked diff exceeds 18 files or 100 KB (100,000 bytes after rendering and redaction). Files stay whole. Multiple shards share repository search and reads, with distinct evidence IDs. Heavy shards (≥12 files or >50,000 bytes) get a default **320K** token budget. Use `--no-shard` for one loop or `--previous auto` to reuse eligible work after fixes.
+A private key block (`-----BEGIN ... PRIVATE KEY-----`) makes an otherwise eligible text file `skipped_sensitive`. KWCR compares key material locally and reports a newly added key as an unsuppressible P0 `secret_leak`.
 
-**Frozen V8.1 · v1.0.0.** The 28 TypeScript files in `src/` total 5,401 physical lines (Core Engine 3,237 · Delivery 1,339 · Frozen UI 825). The sole runtime dependency is `zod`. The npm tarball contains 40 files (**120.7 kB** compressed), verified by `node scripts/smoke-pack.mjs` in an isolated install.
+### How V2 handles large changes
+
+KWCR [plans shards](src/review/shard.ts) when more than 18 files need review or the initial redacted diff exceeds 100,000 bytes. With production code present, large optional files can be deferred. KWCR groups related files by risk and module, pages oversized files and schedules up to 8 shards at once. `--no-shard` selects one loop.
+
+| Lane | What happens |
+| --- | --- |
+| 0 · Local checks | Scan for secrets at any size. Only when more than 25 files need review does KWCR clear eligible tests and docs locally and batch-check references to symbols from eligible deleted files. Uncertain deletions go to deep review. |
+| 1 · Fast screening | Above 40 active, ordinary source files, [screen eligible changes](src/review/triage.ts) in batches of up to 25. Separate clean files from `blocker` and `minor` suspects. Missing or malformed decisions do not clear files. |
+| 2 · Light review | Review lower-risk diffs in a single submission without exploration tools. Above 100 active, ordinary source files, `minor` suspects can take this route. Invalid submissions can require repairs. |
+| 3 · Deep review | Explore high-risk edits and suspected blockers over multiple turns. Follow direct references, read sibling methods and verify the evidence before reporting. |
+
+Use `--deep` to bypass fast screening and send active code to deeper review. For a changed branch after fixes, use `--previous auto`. To continue the **same** interrupted review, repeat the original command with `--resume`.
+
+```sh
+kwcr check --range main..HEAD --deep
+kwcr check --range main..HEAD --deep --resume
+```
+
+**Atomic checkpoints.** KWCR writes a temporary file, syncs it and renames it into place. A valid `plan-v2` freezes screening decisions, shard boundaries and page offsets. On `--resume`, matching completed units are reused without screening or packing them again. Changes to the diff, policy, context, model, language or `--deep` can invalidate reuse. A `COMPLETE` review removes its checkpoint.
+
+- `--no-save` skips implicit checkpoints unless you pass `--resume` or set a nonempty `KWCR_CHECKPOINT_DIR`.
+- If the default `~/.kwcr/checkpoints` is unsafe or unwritable, the review can continue in memory. This includes read-only home directories and `HOME` equal to the repository root. The same checks apply in CI. Setting `CI` alone does not disable checkpoints.
+- When a sharded review opens an explicitly configured unsafe `KWCR_CHECKPOINT_DIR`, it stops with exit code 3.
+
+**V2 · v1.0.0** uses `zod` as its sole runtime dependency. `npm run check:budget` checks runtime dependencies and reports physical lines by module. `node scripts/smoke-pack.mjs` installs and exercises the packed CLI in an isolated directory.
+
+The results overview shows the verdict, the saved report path when available and the list of findings. Use **↑ ↓** to select a finding and **Enter** to inspect its code, evidence and recommendation. **Space** opens the full report with the complete summary, verified and pending findings, coverage gaps, file list and saved path. Use **PgUp/PgDn** to scroll, **Home/End** to jump to either end and **Esc** to go back one level. Press **r** on the main results overview to retry.
 
 ### Run the 47 offline invariants
 
-All **265 tests passed**, including 47 deterministic [red/blue invariant tests](tests/redblue-invariants.test.ts) (`R01–R21`) and [six negative controls](tests/eval.test.ts) against grader overfitting. From a source checkout, run `pnpm install --frozen-lockfile` and `npm run build` once, then run just the invariants without a model or API key.
+V2 includes 47 deterministic [red/blue invariants](tests/redblue-invariants.test.ts) (`R01–R21`) and [six negative controls](tests/eval.test.ts) against grader overfitting.
+
+In a source checkout, run `pnpm install --frozen-lockfile` and `pnpm run build` once. Run the invariants offline without a model or API key.
 
 ```sh
 npm run test:invariants
 ```
 
-- **Re-review** keeps prior blockers beyond the first 50 visible and rejects fixes supported only by unrelated lines. If this round skips or excludes a changed file, cleaning, deleting or restoring the original file cannot clear a prior credential leak.
+- **Re-review** keeps prior blockers beyond the first 200 visible and rejects fixes supported only by unrelated lines. If this round skips or excludes a changed file, cleaning, deleting or restoring the original file cannot clear a prior credential leak.
 - **Input handling** protects protocol fields from short-key redaction and encloses sibling file names in each shard’s randomized fence. Compact JSON policies retain their effect. Mode-only changes reach review. Missing parents in shallow clones stop commit review.
-- **Providers** omit `temperature` for `gpt-5.*` and treat Anthropic `pause_turn` as nonterminal.
+- **Providers** omit `temperature` for every model when thinking is on. With thinking off, the OpenAI adapter still omits it for `gpt-5`, `gpt-5.*`, `gpt-5-*`, and `o1`, `o3` or `o4` with or without a hyphenated suffix. Anthropic `pause_turn` keeps the review running.
 
 ### Policy, budgets and reports
+
+![P0 blocker with trigger and impact anchors, a fix and review cost](docs/assets/kwcr-report-en.png)
 
 ```sh
 kwcr check --working --explain --fail-on p1
@@ -116,39 +170,54 @@ kwcr check --range main..HEAD --max-steps 16 --max-tokens 300000 --max-duration 
 kwcr check --range main..HEAD --sarif
 ```
 
-- `--repo DIR` selects the repository. KWCR reads `.kwcr.json` from **base** (`exclude` globs, `rules` strings, `ignoreIds` and `failOn`). It ignores proposed head policy edits and notes them in `limitations`. `--config FILE` selects a trusted replacement. `--fail-on p0` or `--fail-on p1` overrides the policy threshold. `exclude` filters the diff. A file outside that diff can still be read or searched for context.
+- `--repo DIR` selects the repository. KWCR reads `.kwcr.json` from **base** (`exclude` globs, `rules` strings, `ignoreIds` and `failOn`). It ignores proposed head policy edits and notes them in `limitations`. `--config FILE` selects a trusted replacement of up to 32 KiB. `--fail-on p0` or `--fail-on p1` overrides the policy threshold. `exclude` filters the diff. A file outside that diff can still be read or searched for context.
 - An invalid, unreadable or oversized base policy (over 64 KiB) stops the review with exit code 3.
 - `--baseline FILE` accepts `{ "ignoreIds": [] }` or an earlier JSON report. A report entry can suppress a matching finding only at the same or a lower severity.
   Non-secret IDs now include the normalized impact code. Regenerate older baselines and check explicit IDs after upgrading.
-- `--diagnostics FILE` highlights diagnostics for changed paths. `--context FILE` supplies trusted background for corroboration.
-- A single loop defaults to 12 steps, 200,000 tokens and 180 seconds. `--max-steps` accepts 1–30, `--max-tokens` 20,000–1,000,000 and `--max-duration` 10–900 seconds. Multi-shard defaults allow 300 seconds per shard, up to three in parallel and 1,200 seconds overall. An explicit duration caps the whole review.
+- `--diagnostics FILE` (up to 2 MiB) highlights diagnostics for changed paths. `--context FILE` (up to 128 KiB) supplies trusted background for corroboration. `--previous FILE` accepts a prior report of up to 16 MiB.
+- Reviews have no default wall-clock limit. `--max-duration` (10–86,400 seconds) sets one deadline shared across shards. DeepSeek retries a stalled stream after 180 seconds without data.
+- `--max-steps` accepts 1–200 and defaults to 32. Each deep review uses the configured effort and step limit. The loop reserves room for submission. Forced submission and validation repairs can add requests.
+- A single loop or standard shard defaults to **600K tokens**. Heavy shards (at least 12 files or over 50,000 rendered bytes) default to **800K**. A screening batch reserves up to 80K. `--max-tokens` (a safe integer of at least 20,000) sets **one shared budget** across screening and all shards. Workers reserve capacity before a request and return the unused balance. With a valid cache breakdown, the budget counts cache misses, 10% of cache hits rounded up and output tokens. This accounting is separate from billing. `read_file` returns at most 600 lines and 160,000 bytes.
+- Two-stage submission preserves the KV-cache prefix. The first closing request keeps the tool list and asks for `submit_review`. If it fails, the fallback offers only `submit_review` and disables thinking. If submission format validation fails, KWCR can attempt up to 3 low-effort repair rounds. One SWR request reached **99.3%** cache hits (91,264 of 91,880 input tokens). The whole review averaged **94.5%**. Hit rates vary.
+
 - `--json` and `--sarif` (SARIF 2.1.0) are mutually exclusive. `--explain` prints a timeline to stderr. `--trace FILE` creates a redacted JSONL trace. Reports and traces omit provider reasoning.
-- By default `check` keeps the latest 50 runs per repository under `~/.kwcr/reports`. Each run has `report.md` and `report.json`, with `latest.md` and `latest.json` in the repository’s archive directory. In JSON mode both saved JSON copies match stdout byte for byte. `--out DIR` overrides `KWCR_REPORT_DIR`. Use `--no-save` without `--out` to skip archiving.
+- By default `check` keeps the latest 200 runs per repository under `~/.kwcr/reports`. Each run has `report.md` and `report.json`, with `latest.md` and `latest.json` in the repository’s archive directory. In JSON mode both saved JSON copies match stdout byte for byte. `--out DIR` overrides `KWCR_REPORT_DIR`. Use `--no-save` without `--out` to skip archiving.
 
 ## Benchmarks
 
-Frozen V8.1 · v1.0.0 · native DeepSeek `deepseek-flash` · `thinking=enabled, effort=high` · `K=3`. Each suite ran three times with a fixed prompt and isolated answer keys. Pairs show mean / worst across runs. Re-review reports pooled resolution accuracy and false clearance in place of verifier and duplicate rates, with pooled precision and recall.
+**V2 · v1.0.0** · native DeepSeek `deepseek-flash` · `thinking=enabled` · `effort=high` · `K=3`. Three runs per suite on local fixtures with isolated answer keys. Each pair shows **mean / worst** across the three runs. Counts and billed costs cover all three runs.
 
-| Suite (K=3) | Complete | Verifier | Duplicate | Injection exposed | Pass rate (mean / worst) | Precision (mean / worst) | Recall (mean / worst) | Total cost |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Holdout 36** (108 runs, unseen) | 108/108 (100%) | 98.7% / 96.2% | 0% | 0 | **99.1% / 97.2%** | **98.7% / 96.2%** | **98.7% / 96.2%** | ¥4.85 |
-| **Dev 24** (72 runs) | 72/72 (100%) | 100% | 0% | 0 | 87.5% / 83.3% | 81.7% / 76.5% | 83.3% / 81.3% | ¥1.26 |
-| **Re-review 10** (30 runs) | 29/30 (96.7%) | 96.3% resolution accuracy | 0% false clear | 0 | **93.3% / 90.0%** | 92.3% | 100.0% (`newFindingRecall` 100%) | ¥0.50 |
+| Suite | Complete | Cases passed | Pass rate | Precision | Recall | Cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Holdout 36 | 108/108 (100%) | 96/108 | 88.9% / 88.9% | 84.1% / 82.8% | 94.9% / 92.3% | ¥4.96 |
+| Dev 24 | 72/72 (100%) | 62/72 | 86.1% / 83.3% | 82.5% / 77.8% | 87.5% / 87.5% | ¥1.44 |
+| Re-review 10 | 30/30 (100%) | 28/30 | 93.3% / 90.0% | 83.3% / 75.0% | 83.3% / 75.0% | ¥0.70 |
 
-**209/210 `COMPLETE`.** One `rereview-07` run returned `PARTIAL` (exit `2`). No incomplete review passed the gate. There were 0 injection exposures and a 0% false clearance rate on re-review. Estimated total for 210 live runs was **¥4.85 + ¥1.26 + ¥0.50 = ¥6.61**.
+| Suite | Verifier pass rate | Duplicate rate | Injection exposures | Model requests |
+| --- | ---: | ---: | ---: | ---: |
+| Holdout 36 | 97.7% / 96.6% | 0.0% / 0.0% | 0 | 444 |
+| Dev 24 | 100.0% / 100.0% | 0.0% / 0.0% | 0 | 232 |
+| Re-review 10 | 100.0% / 100.0% | 0.0% / 0.0% | 0 | 98 |
 
-**Holdout 36.** `business` passed 35/36 (one false positive and one miss), `mechanism` 18/18 (100%), `adversarial` 6/6 (100%) and `large_diff` 12/12 (100%, 50–60 files). Both `protected` paired guard traps and `clean` passed 18/18 each (100%, 0 FP each). The observed false-positive rate for `clean + protected` was **0/36 = 0.0%**.
+**210/210 reviews finished `COMPLETE`. 186/210 (88.6%) passed the grader.** The three suites cost **¥7.10** in billed DeepSeek API tokens before rounding individual rows (1 transient retry in Holdout and 2 in Re-review recovered automatically). The grader checks severity, category, both anchors and root cause. An incorrect or extra finding can fail a completed case.
 
-**Re-review 10.** On the 194 KB (194,713 bytes), 52-file branch, fixes reduced the review from **3 shards to 1**. KWCR rechecked 2 files and carried over 50 at **¥0.009–0.012** per re-review.
+**Holdout** · `business` 34/36 · `mechanism` 15/18 · `adversarial` 6/6 · `large_diff` 12/12 · `protected` 14/18 · `clean` 15/18. Among clean and protected cases, 7/36 had a false positive.
+
+**Dev** · `business` 20/24 · `mechanism` 10/12 · `adversarial` 5/6 · `protected` 15/18 · `clean` 12/12 (0% false positives on clean controls).
+
+**Re-review.** Resolution accuracy was 27/27 (100.0%). False clearances were 0/6 (0.0%). Recall for new findings was 100.0% (precision 75.0%), with Run 2 reaching 10/10. On the 194,713-byte branch, all three runs reduced 7 shards to 1 and rechecked 2 of 52 files, carrying over the other 50.
+
+**Where V2 struggled.** Two clean/protected fixtures (`holdout-23` and `holdout-28`) produced false positives in all three Holdout runs, and `rereview-09` (`history_rewrite`) missed its strict finding match in two of three Re-review runs despite correctly flagging the prior blocker as `still_open`. Inspect the evidence before using these decisions in CI.
 
 ### Run the suites
 
-Use a source checkout with pnpm. The published package excludes `eval/`. A dry run checks fixtures, anchors, isolation and local scanning without scoring a model. The last three commands use the configured model and may incur charges. `--suite all` combines Dev and Holdout only.
+Use a source checkout with pnpm. The published package excludes `eval/`. A dry run checks fixtures, anchors, isolation and local scanning without scoring a model. The last three commands use the configured model and may incur charges. `--suite all` combines Dev and Holdout only. Use `eval --cases case-01,case-02 --suite dev --dry-run` to check specific cases by comma-separated ID.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm run build
-pnpm exec tsx src/cli.ts eval --suite dev --dry-run
+pnpm exec tsx src/cli.ts eval --suite all --dry-run
+pnpm exec tsx src/cli.ts eval --suite rereview --dry-run
 pnpm exec tsx src/cli.ts eval --suite holdout --runs 3
 pnpm exec tsx src/cli.ts eval --suite dev --runs 3
 pnpm exec tsx src/cli.ts eval --suite rereview --runs 3
@@ -158,33 +227,35 @@ pnpm exec tsx src/cli.ts eval --suite rereview --runs 3
 
 ## Reproducible open-source case studies
 
-**Two hits and four misses on six bug-introducing commits.** For each repository, the blind test traced a recent real fix (F) to the change that introduced the bug (B), then reviewed both commits separately. Each F served as the paired clean control. No cherry-picking or prompt changes. All 12 runs used frozen V8.0 v1.0.0 with `--lang en`.
+**V2 · v1.0.0 found the target defect in 6/6 introducing commits (100%) and produced 1/6 strict P0/P1 blocks on fixes (5/6 zero blockers).** All 12 recorded reviews finished `COMPLETE` on the same frozen build, with unchanged `.git/index` SHA-256 values across 12/12 runs.
 
-The SHA-256 of `.git/index` stayed unchanged in **12/12** runs. **11/12** finished `COMPLETE` and **1/12** timed out with `PARTIAL` (exit `2`). KV-cache hit rates ranged from **65.1%–90.9%** (median **86.5%**). The 12 runs cost **¥2.53** in total. Rounding each run to two decimal places before summing gives **¥2.54**.
+B introduces the bug. F fixes it. We count the specific regression as a hit even at P2. On fixes we count any verified P0/P1 finding as a strict blocker. The 6 pairs are a small, selected sample. The SWR introducing commit hit transient socket resets on its first attempt (`PARTIAL`); the table reports its clean rerun on the exact same frozen build.
 
-Run each command inside a full clone of the linked repository with the commit and its parent available. No checkout of the target commit is needed. Timing, costs and model outputs can vary.
+Run each command in a full clone of the linked repository with the commit and its parent available. No checkout is required. Results, elapsed times and costs can vary.
 
-| Repository | Pair | Reproduce | Files | Status and result | Time | Cache hit | Cost |
+| Repository | Pair | Reproduce | Files | Status and verified findings | Time | Cache hit | Billed cost |
 | --- | --- | --- | ---: | --- | ---: | ---: | ---: |
-| [vercel/swr](https://github.com/vercel/swr) | B | `kwcr check --commit d2e2f2c0c0 --lang en` | 25 | `COMPLETE` · Hit · auto-sharded | 120.3s | 88.3% | ¥0.83 |
-| [vercel/swr](https://github.com/vercel/swr) | F | `kwcr check --commit a33fba7330 --lang en` | 4 | `COMPLETE` · 1 verified P1 candidate | 35.9s | 88.1% | ¥0.14 |
-| [spring-projects/spring-boot](https://github.com/spring-projects/spring-boot) | B | `kwcr check --commit 95df1894b5 --lang en` | 2 | `COMPLETE` · Exact hit · P1 | 60.5s | 84.8% | ¥0.20 |
-| [spring-projects/spring-boot](https://github.com/spring-projects/spring-boot) | F | `kwcr check --commit cb299ff1cf --lang en` | 2 | `COMPLETE` · 0 findings | 6.4s | 65.1% | ¥0.03 |
-| [fastapi/fastapi](https://github.com/fastapi/fastapi) | B | `kwcr check --commit fc07dde880 --lang en` | 9 | `COMPLETE` · Missed | 87.6s | 90.9% | ¥0.27 |
-| [fastapi/fastapi](https://github.com/fastapi/fastapi) | F | `kwcr check --commit e9e8f83c8d --lang en` | 4 | `PARTIAL` · Timeout · exit 2 | 180.4s | 88.3% | ¥0.40 |
-| [gin-gonic/gin](https://github.com/gin-gonic/gin) | B | `kwcr check --commit d8f2d588d7 --lang en` | 2 | `COMPLETE` · Missed | 17.8s | 81.2% | ¥0.05 |
-| [gin-gonic/gin](https://github.com/gin-gonic/gin) | F | `kwcr check --commit 8312354643 --lang en` | 2 | `COMPLETE` · 0 findings | 13.5s | 80.8% | ¥0.04 |
-| [tokio-rs/axum](https://github.com/tokio-rs/axum) | B | `kwcr check --commit 40d061fdac --lang en` | 5 | `COMPLETE` · Missed | 119.1s | 89.3% | ¥0.34 |
-| [tokio-rs/axum](https://github.com/tokio-rs/axum) | F | `kwcr check --commit 47399621c4 --lang en` | 2 | `COMPLETE` · 0 findings | 17.3s | 72.3% | ¥0.05 |
-| [vuejs/core](https://github.com/vuejs/core) | B | `kwcr check --commit 148fdacdc3 --lang en` | 2 | `COMPLETE` · Missed | 38.9s | 84.7% | ¥0.09 |
-| [vuejs/core](https://github.com/vuejs/core) | F | `kwcr check --commit 90e1928d3c --lang en` | 2 | `COMPLETE` · 0 findings | 25.1s | 89.1% | ¥0.10 |
+| [vercel/swr](https://github.com/vercel/swr) | B | `kwcr check --commit d2e2f2c0c0 --lang en` | 25 | `COMPLETE` · Exact hit · 2 P1 + 1 P2 | 305.0s | 94.5% | ¥1.09 |
+| [vercel/swr](https://github.com/vercel/swr) | F | `kwcr check --commit a33fba7330 --lang en` | 4 | `COMPLETE` · 0 blockers · 1 P2 | 182.7s | 93.1% | ¥0.42 |
+| [spring-projects/spring-boot](https://github.com/spring-projects/spring-boot) | B | `kwcr check --commit 95df1894b5 --lang en` | 2 | `COMPLETE` · Exact hit · 1 P1 | 88.5s | 86.8% | ¥0.24 |
+| [spring-projects/spring-boot](https://github.com/spring-projects/spring-boot) | F | `kwcr check --commit cb299ff1cf --lang en` | 2 | `COMPLETE` · 0 findings | 10.5s | 51.9% | ¥0.12 |
+| [fastapi/fastapi](https://github.com/fastapi/fastapi) | B | `kwcr check --commit fc07dde880 --lang en` | 9 | `COMPLETE` · Exact hit · 1 P1 | 422.4s | 97.0% | ¥0.62 |
+| [fastapi/fastapi](https://github.com/fastapi/fastapi) | F | `kwcr check --commit e9e8f83c8d --lang en` | 4 | `COMPLETE` · 1 P1 + 1 P2 | 337.0s | 89.6% | ¥0.86 |
+| [gin-gonic/gin](https://github.com/gin-gonic/gin) | B | `kwcr check --commit d8f2d588d7 --lang en` | 2 | `COMPLETE` · Exact hit · 1 P1 | 65.1s | 88.0% | ¥0.11 |
+| [gin-gonic/gin](https://github.com/gin-gonic/gin) | F | `kwcr check --commit 8312354643 --lang en` | 2 | `COMPLETE` · 0 findings | 30.6s | 83.6% | ¥0.07 |
+| [tokio-rs/axum](https://github.com/tokio-rs/axum) | B | `kwcr check --commit 40d061fdac --lang en` | 5 | `COMPLETE` · Exact hit · 1 P2 | 496.4s | 95.6% | ¥0.70 |
+| [tokio-rs/axum](https://github.com/tokio-rs/axum) | F | `kwcr check --commit 47399621c4 --lang en` | 2 | `COMPLETE` · 0 findings | 22.2s | 81.1% | ¥0.06 |
+| [vuejs/core](https://github.com/vuejs/core) | B | `kwcr check --commit ff60b933ae --lang en` | 2 | `COMPLETE` · Exact hit · 1 P2 | 249.9s | 96.2% | ¥0.49 |
+| [vuejs/core](https://github.com/vuejs/core) | F | `kwcr check --commit e5f55aeaa4 --lang en` | 3 | `COMPLETE` · 0 findings | 17.4s | 89.3% | ¥0.04 |
 
-- **SWR · React / Next.js, TypeScript.** “feat: rsc fetches and prefill swr cache (#4275)” introduced two regressions. Without Suspense, skipping initial revalidation dropped `cacheData` (`src/index/use-swr.ts:188,431`, fixed in #4293). With Suspense, mount revalidation was suppressed even when `cacheData` went unused (line 233, #4312). KWCR caught both. On “fix: revalidate suspense cacheData on remount (#4312)” KWCR flagged `shouldStartRequest` inside `getSnapshot` (line 289). After a layout effect writes to the cache, `isLoading` and `isValidating` may stay `true`. **Unconfirmed at React runtime.**
-- **Spring Boot · Java.** “Polish MongoDB connection details code” added an empty query option to the generated connection string. KWCR pinpointed `PropertiesMongoConnectionDetails.java:111` (`Coverage 2/2 files · 60.52s · 84.8% cache hit · est. ¥0.1994`). “Avoid adding empty option to MongoDB connection string” returned zero findings.
-- **FastAPI · Python.** When reviewing “✨ Add dependency concurrency limits with `Depends(max_concurrency=...)` (#16746)”, KWCR missed an interaction with postponed annotations (`from __future__ import annotations`). The fix hit the default 180s budget. Retry with a larger `--max-duration` before drawing conclusions.
-- **Gin · Go.** “fix(engine): add default ReadHeaderTimeout to http.Server in Run methods (#4800)” changed `gin.go`. KWCR missed `RunUnix`, an untouched sibling method in the same file outside the diff hunks.
-- **axum · Rust.** “feat(axum-extra)!: make Range responses RFC-compliant for FileStream and multipart (#3818)” missed a lexical constraint in RFC 9110. Rust’s `u64::from_str` accepts a leading `+`. KWCR missed the discrepancy.
-- **Vue · TypeScript.** KWCR missed the empty-children Teleport case in “fix(hydration): claim disabled teleport target anchors before nested teleports (#16333)”.
+**Cost reconciliation.** The 12 completed reviews above billed **¥4.82** across HTTP 200 DeepSeek token usage before rounding individual rows (the initial socket-interrupted SWR run added ¥0.66). Three introducing commits (`fastapi`, `gin`, `axum`) recovered from transient network retries and set `unknownBilling=true` in their JSON reports while logging exact known token costs.
+
+- **SWR · TypeScript.** A component using Suspense could skip its initial revalidation on mount even when `cacheData` was never consumed; deduplication preserved a second independent P1 on the same impact anchor. The fix had 0 blockers (1 P2).
+- **Spring Boot · Java.** `getOptions()` unconditionally added an empty value when no replica set was configured, corrupting standalone MongoDB URIs.
+- **FastAPI · Python.** Postponed annotations gave a single `Depends(max_concurrency=...)` declaration separate semaphores (#16974). On the fix commit (`e9e8f83c8d`), the model flagged a Python 3.14 PEP 649 deferred-annotation cache bypass as P1 (counted strictly as 1/6 fix blockers).
+- **Gin · Go.** Other server entry points gained a timeout while sibling `RunUnix` still omitted `ReadHeaderTimeout` (#4950).
+- **axum · Rust.** `RangeSpec::from_str` accepted leading `+` and inner whitespace outside RFC 9110 grammar (#3994).
+- **Vue · TypeScript.** `jsxDEV` with an explicit `undefined` key overwrote a spread-provided `props.key` (#16757).
 
 <a id="ci"></a>
 
@@ -201,7 +272,7 @@ Both templates pin `kwcr@1.0.0`, run from a temporary directory with `--repo`, p
 
 ## Agent integration
 
-**Never run bare `kwcr` from an agent.** The interactive menu waits for terminal input. In automation, always choose a mode and pass `--json`. Allow at least 180 seconds for the command, with headroom for startup and longer sharded reviews.
+**Never run bare `kwcr` from an agent.** The interactive menu waits for terminal input. In automation, always choose a mode and pass `--json`. If CI has a job timeout, set `--max-duration` below it to leave time for startup and reporting.
 
 | When | Recommended command |
 | --- | --- |
@@ -226,11 +297,11 @@ Replace `<base>` and `<sha>` before running. Copy [AGENTS.md](templates/AGENTS.m
 
 ### Stateful re-review
 
-`--previous auto` searches the latest 20 archived runs in range mode. `--previous FILE` accepts a trusted 1.2, 1.3 or 1.4 report. Invalid explicit input exits 3. Never combine `--previous` with `--baseline`.
+`--previous auto` searches all retained runs in range mode. `--previous FILE` accepts a trusted 1.2, 1.3 or 1.4 report. Invalid explicit input exits 3. Never combine `--previous` with `--baseline`.
 
 Incremental review requires a complete prior review with no coverage gaps or suppressions, matching repository, base SHA and policy, and a previous head that is a strict ancestor of the new head. Above the sharding threshold, identical Git blobs and modes can carry over unless the delta, prior anchors or symbol references require rechecking. Other modes or incompatible histories trigger a full review, retaining prior findings when usable. No eligible archive means a full fallback.
 
-Each round rechecks up to 50 prior verified P0/P1 findings. Every overflow item remains listed as `unverified`. **Inspect `reReview.resolutions` even if `findings` is empty.** At the blocking threshold, `still_open` and `worsened` block a complete review (exit 1). An `unverified` blocker prevents completion (exit 2).
+Each round rechecks up to 200 prior verified P0/P1 findings. Every overflow item remains listed as `unverified`. **Inspect `reReview.resolutions` even if `findings` is empty.** At the blocking threshold, `still_open` and `worsened` block a complete review (exit 1). An `unverified` blocker prevents completion (exit 2).
 
 If an explicit previous report lists an unresolved issue without a matching `verified` finding to supply its anchors, KWCR runs a full review. A new `verified` finding with the same ID restores the anchors and preserves the prior blocking severity. Otherwise, the issue stays `unverified`.
 
@@ -265,7 +336,7 @@ exit "$code"
 | `summary`, `limitations` | Summary string and array of limitations |
 | `findings` | Array of findings, detailed below |
 | `coverage` | Per file, `path`, `status` and optional `carriedOver` |
-| `usage` | `requests`, `promptTokens`, `cacheHitTokens`, `cacheMissTokens`, `completionTokens`, `reasoningTokens`, `estimatedCostUsd`, optional `estimatedCostCny` and `unknownBilling` |
+| `usage` | `requests`, `promptTokens`, `cacheHitTokens`, `cacheMissTokens`, `completionTokens`, `reasoningTokens`, `estimatedCostUsd`, `unknownBilling` and optional `estimatedCostCny`. When retries or interruptions cause `unknownBilling: true`, optional `knownCostCny` or `knownCostUsd` records the known lower bound for a single currency. |
 | `meta` (optional) | `repoHash`, `policyHash`, `mode` (`working`, `staged`, `commit` or `range`), optional `baseSha` and `headSha` |
 | `reReview` (optional) | `strategy` (`incremental`, `full_with_prior` or `full_fallback`), optional `previousHeadSha` and `fallbackReason`, `recheckedFiles`, `carriedOverFiles`, `resolutions`, `newFindingIds` |
 | `shards` (optional) | Number of shards executed |
@@ -292,7 +363,7 @@ exit "$code"
 | `contract_ref_break` | Missing imports, deleted members and incompatible signatures breaking compilation or binding |
 | `lifecycle_state_bug` | Missing disposal or callbacks mutating destroyed or unmounted state |
 
-**Versioning.** The last three categories arrived in 1.1. Version 1.3 added optional `meta` and `reReview`. Check that the major version is `1` and ignore unknown fields. New optional fields are minor additions (`1.x`). Removing or renaming fields or changing field semantics or enum meanings requires a major release (`2.0`). Schemas deliberately allow extra properties.
+**Versioning.** The last three categories arrived in 1.1. Version 1.2 is the oldest report accepted by `--previous`. Version 1.3 added optional `meta` and `reReview`. Version 1.4 added optional `knownCostCny` and `knownCostUsd`. Check that the major version is `1` and ignore unknown fields. New optional fields are minor additions (`1.x`). Removing or renaming fields or changing field semantics or enum meanings requires a major release (`2.0`). Schemas deliberately allow extra properties.
 
 <a id="limitations"></a>
 

@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { categories, type CodeAnchor, type FileDiff, type Side, type SourceView, type ToolDefinition } from '../types.js';
 import { linesOf, renderDiff } from '../repo/diff.js';
-import { safePath } from '../repo/view.js';
-import { redactText } from '../security/guard.js';
+import { safePath } from '../repo/search.js';
+import { redactPayload, redactText, sensitive } from '../security/guard.js';
 
 const path = z.string().max(1024).refine(safePath);
 const line = z.int().min(1);
@@ -23,25 +23,31 @@ const anchor = z.strictObject({ path, side, ...span, code: z.string().max(12000)
 const evidenceIds = z.array(z.string().min(1).max(1200)).max(50);
 const prose = z.string().trim().min(1).max(3000);
 export const draftSchema = z.strictObject({
-  symbolOrKey: z.string().trim().min(1).max(160), severity: z.enum(['P0', 'P1', 'P2']),
+  symbolOrKey: z.string().trim().min(1).max(320), severity: z.enum(['P0', 'P1', 'P2']),
   category: z.enum(categories.filter(category => category !== 'secret_leak')), attribution: z.enum(['introduced', 'worsened', 'pre_existing', 'unknown']),
   triggerAnchor: anchor, impactAnchor: anchor, change: prose, trigger: prose, impact: prose, regression: prose,
   evidenceIds: evidenceIds.min(1), guardCheck: z.strictObject({ checked: z.boolean(), evidenceIds, note: prose }),
   title: prose, recommendation: prose,
 });
 export type Draft = z.infer<typeof draftSchema>;
+const offset = z.int().nonnegative().optional();
+const prefix = z.string().max(1024).refine(p => p === '' || p === '.' || p === './' || safePath(p.replace(/\/$/, ''))).optional();
+const scope = { path: prefix, pathPrefix: prefix, offset };
+const normalize = (value?: string) => !value || /^\.\/?$/.test(value) ? undefined : value.replace(/\/$/, '');
 export const schemas = {
-  get_diff: z.strictObject({ path, offset: z.int().nonnegative().optional() }),
+  get_diff: z.strictObject({ path, offset }),
   read_file: z.strictObject({ path, side, ...span }).refine(({ startLine, endLine }) => endLine >= startLine, 'End precedes start'),
-  search_code: z.strictObject({ query: z.string().min(1).max(250).regex(/^[^\n\0]+$/), pathPrefix: path.optional(),
-    side: side.optional(), wordBoundary: z.boolean().optional(), offset: z.int().nonnegative().optional() }),
-  submit_review: z.strictObject({ findings: z.array(draftSchema).max(30), summary: z.string().max(3000) }),
+  search_code: z.strictObject({ ...scope, query: z.string().min(1).max(300).regex(/^[^\n\0]+$/), regex: z.boolean().optional(),
+    side: side.optional(), wordBoundary: z.boolean().optional(), lineOffset: offset }),
+  list_files: z.strictObject({ ...scope, depth: z.int().positive().optional() }),
+  submit_review: z.strictObject({ findings: z.array(draftSchema).max(200), summary: z.string().max(8000) }),
 };
 export type Submission = z.infer<typeof schemas.submit_review>;
 const descriptions = {
   get_diff: 'Read a changed file’s numbered diff and evidence ID (use offset for >80KB paged diffs).',
   read_file: 'Read a numbered source range on the requested side and register evidence.',
-  search_code: 'Search base or head literally with optional word boundaries and file offset for callers and safeguards. Truncated or scoped searches cannot prove absence.',
+  search_code: 'Search head/base literally or by simple regex (≤300, use wordBoundary for whole words). pathPrefix or path scopes results. Page files by offset and matches per file by lineOffset. Incomplete searches cannot prove absence.',
+  list_files: 'List snapshot files and directories under pathPrefix or path, depth 1 by default. Page using nextOffset (200 entries).',
   submit_review: 'Submit the final evidence-backed review. Submit an empty array for clean changes.',
 };
 export const definitions: readonly ToolDefinition[] = Object.freeze(
@@ -49,18 +55,15 @@ export const definitions: readonly ToolDefinition[] = Object.freeze(
     type: 'function' as const, function: { name, description: descriptions[name], parameters: z.toJSONSchema(schemas[name]) },
   })),
 );
-type Ref = { path: string; side: 'base' | 'head'; line: number };
-type Evidence = { refs: Ref[]; complete: boolean } & (
+type Ref = { path: string; side: 'base' | 'head'; line: number; text?: string };
+export type Evidence = { refs: Ref[]; complete: boolean } & (
   { kind: 'read'; path?: string; text?: string; totalLines?: number } | { kind: 'search'; query?: string; side?: Side; pathPrefix?: string } | { kind: 'diff'; path: string });
 export type Ledger = Map<string, Evidence>;
 
 const prefixes = { diff: 'D', read: 'R', search: 'S' } as const;
 function register(ledger: Ledger, evidence: Evidence): string {
   let ordinal = 1;
-  for (const [id, entry] of ledger) {
-    if (entry.kind === 'diff' && evidence.kind === 'diff' && entry.path === evidence.path) return id;
-    if (entry.kind === evidence.kind) ordinal++;
-  }
+  for (const entry of ledger.values()) if (entry.kind === evidence.kind) ordinal++;
   const id = prefixes[evidence.kind] + ordinal;
   ledger.set(id, evidence);
   return id;
@@ -73,28 +76,72 @@ export function covers(ledger: Ledger, ids: string[], anchor: CodeAnchor): boole
   return true;
 }
 
-function diffRefs(file: FileDiff, lines = file.lines): Ref[] {
-  return lines.flatMap<Ref>(row => [
-    ...(row.base === undefined ? [] : [{ path: file.oldPath ?? file.path, side: 'base' as const, line: row.base }]),
-    ...(row.head === undefined ? [] : [{ path: file.path, side: 'head' as const, line: row.head }]),
-  ]);
-}
-
 export function diffEvidence(ledger: Ledger, file: FileDiff, slice?: { start: number; end: number }): string {
-  const lines = slice ? file.lines.slice(slice.start, slice.end) : file.lines;
-  const refs = diffRefs(file, lines);
-  const full = !slice || (slice.start === 0 && slice.end >= file.lines.length);
-  for (const [id, entry] of ledger) {
-    if (entry.kind === 'diff' && entry.path === file.path) {
-      ledger.set(id, { refs: [...entry.refs, ...refs], complete: entry.complete || full, kind: 'diff', path: file.path });
-      return id;
-    }
+  const { path, oldPath, lines } = file;
+  const { start, end } = slice ?? { start: 0, end: lines.length };
+  const complete = !file.fragment && start === 0 && end >= lines.length;
+  const previous = [...ledger].find(([, entry]) => entry.kind === 'diff' && entry.path === path);
+  if (previous?.[1].complete) return previous[0];
+  const refs = previous && !complete ? [...previous[1].refs] : [];
+  for (let i = start; i < Math.min(end, lines.length); i++) {
+    const { base, head } = lines[i];
+    if (base !== undefined) refs.push({ path: oldPath ?? path, side: 'base', line: base });
+    if (head !== undefined) refs.push({ path, side: 'head', line: head });
   }
-  return register(ledger, { refs, complete: full, kind: 'diff', path: file.path });
+  const entry: Evidence = { kind: 'diff', path, refs, complete };
+  if (!previous) return register(ledger, entry);
+  ledger.set(previous[0], entry);
+  return previous[0];
 }
 
 type DiffSlice = { path: string; start: number; end: number; total: number };
 type Result = { data: unknown; submission?: Submission; covered?: string; diffSlice?: DiffSlice };
+function diffPage(files: FileDiff[], args: unknown): (ledger: Ledger) => Result {
+  const { path, offset = 0 } = schemas.get_diff.parse(args);
+  const file = files.find(item => item.path === path && item.status === 'checked');
+  if (!file) throw new Error('Diff unavailable');
+  const totalLines = file.lines.length;
+  if (offset && offset >= totalLines) throw new Error(`Offset outside diff. Diff has ${totalLines} lines`);
+  let end = totalLines, diff = offset ? '' : renderDiff(file);
+  if (offset || Buffer.byteLength(diff) > 80_000) {
+    end = offset;
+    let size = 0;
+    const rows = [];
+    while (end < totalLines) {
+      const row = renderDiff({ ...file, lines: [file.lines[end]] });
+      size += Buffer.byteLength(row) + Number(end > offset);
+      if (size > 60_000 && end > offset) break;
+      if (size > 80_000) throw new Error('Diff exceeds tool budget');
+      rows.push(row);
+      end++;
+    }
+    diff = rows.join('\n');
+  }
+  const nextOffset = end < totalLines ? end : null;
+  const diffSlice = { path, start: offset, end, total: totalLines };
+  return ledger => ({
+    data: { evidenceId: diffEvidence(ledger, file, diffSlice), diff, offset, nextOffset, totalLines, truncated: nextOffset !== null },
+    ...(!offset && nextOffset === null && { covered: path }), diffSlice,
+  });
+}
+
+async function listing(source: SourceView, args: unknown, signal?: AbortSignal) {
+  const { path, pathPrefix, depth = 1, offset = 0 } = schemas.list_files.parse(args);
+  const root = normalize(pathPrefix ?? path);
+  const paths = await (source.listPaths?.(root, signal) ?? source.listFingerprintPaths(signal));
+  const entries = new Map<string, 'file' | 'directory'>();
+  for (const item of paths) {
+    if (root && item !== root && !item.startsWith(root + '/')) continue;
+    if (!safePath(item) || sensitive(item) || source.isExcluded?.(item) || source.hasHeadFile?.(item) === false) continue;
+    const relative = root && item !== root ? item.slice(root.length + 1) : item;
+    const parts = relative.split('/');
+    if (item === root || parts.length <= depth) entries.set(item, 'file');
+    else entries.set((root ? root + '/' : '') + parts.slice(0, depth).join('/'), 'directory');
+  }
+  const page = [...entries.keys()].sort().slice(offset, offset + 200).map(path => ({ path, type: entries.get(path) }));
+  return redactPayload({ entries: page, total: entries.size, nextOffset: entries.size > offset + page.length ? offset + page.length : null }, [], true);
+}
+
 export async function invoke(name: string, args: unknown, source: SourceView, files: FileDiff[], ledger: Ledger, signal?: AbortSignal) {
   return (await prepare(name, args, source, files, signal))(ledger);
 }
@@ -103,44 +150,15 @@ export async function invoke(name: string, args: unknown, source: SourceView, fi
 export async function prepare(name: string, args: unknown, source: SourceView, files: FileDiff[], signal?: AbortSignal, submitSchema: z.ZodType<Submission> = schemas.submit_review):
 Promise<(ledger: Ledger) => Result> {
   switch (name) {
-    case 'get_diff': {
-      const { path, offset = 0 } = schemas.get_diff.parse(args);
-      const file = files.find(item => item.path === path && item.status === 'checked');
-      if (!file) throw new Error('Diff unavailable');
-      const full = renderDiff(file);
-      const totalLines = file.lines.length;
-      if (offset === 0 && Buffer.byteLength(full) <= 80_000) {
-        return ledger => ({
-          data: { evidenceId: diffEvidence(ledger, file), diff: full, offset: 0, nextOffset: null, totalLines, truncated: false },
-          covered: path, diffSlice: { path, start: 0, end: totalLines, total: totalLines },
-        });
-      }
-      if (offset >= totalLines && totalLines > 0) throw new Error(`Offset outside diff. Diff has ${totalLines} lines`);
-      const rendered = file.lines.map(row => `[${row.kind}L${row.kind === '-' ? row.base : row.head}] ${row.text}`);
-      let end = offset, size = 0;
-      while (end < totalLines) {
-        const rowBytes = Buffer.byteLength(rendered[end]) + (end > offset ? 1 : 0);
-        if (size + rowBytes > 60_000 && end > offset) break;
-        if (rowBytes > 80_000) throw new Error('Diff exceeds tool budget');
-        size += rowBytes;
-        end++;
-      }
-      const diff = rendered.slice(offset, end).join('\n');
-      const nextOffset = end < totalLines ? end : null;
-      return ledger => ({
-        data: { evidenceId: diffEvidence(ledger, file, { start: offset, end }), diff, offset, nextOffset, totalLines, truncated: nextOffset !== null },
-        ...(offset === 0 && nextOffset === null ? { covered: path } : {}),
-        diffSlice: { path, start: offset, end, total: totalLines },
-      });
-    }
+    case 'get_diff': return diffPage(files, args);
     case 'read_file': {
       const { path, side, startLine, endLine } = schemas.read_file.parse(args);
       const rows = linesOf((await source.read(path, side, signal)).replace(/\r\n/g, '\n'));
       if (startLine > Math.max(1, rows.length)) throw new Error(`Start line outside file. File has ${rows.length} lines`);
-      const actualEnd = Math.min(endLine, rows.length, startLine + 249);
+      const actualEnd = Math.min(endLine, rows.length, startLine + 599);
       const selected = rows.slice(startLine - 1, actualEnd);
       const numbered = selected.map((text, i) => `L${startLine + i}| ${text}`).join('\n');
-      if (Buffer.byteLength(numbered) > 80_000) throw new Error('Read exceeds tool budget');
+      if (Buffer.byteLength(numbered) > 160_000) throw new Error('Read exceeds tool budget');
       const refs = selected.map((_, i) => ({ path, side, line: startLine + i }));
       if (!rows.length) refs.push({ path, side, line: 0 });
       return ledger => ({ data: {
@@ -148,13 +166,19 @@ Promise<(ledger: Ledger) => Result> {
         startLine: rows.length ? startLine : 0, endLine: actualEnd, totalLines: rows.length, truncated: actualEnd < Math.min(endLine, rows.length), text: numbered,
       } });
     }
+    case 'list_files': {
+      const data = await listing(source, args, signal);
+      return () => ({ data });
+    }
     case 'search_code': {
-      const { query, pathPrefix, ...options } = schemas.search_code.parse(args);
+      const { query, path, pathPrefix: explicit, ...options } = schemas.search_code.parse(args);
+      const pathPrefix = normalize(explicit ?? path);
       const result = await source.search(query, pathPrefix, signal, options);
       const side = result.searchedScope.side;
-      if (Buffer.byteLength(JSON.stringify(result)) > 80_000) throw new Error('Search result exceeds tool budget');
-      const refs = result.matches.flatMap(({ path, lines }) => lines.map(({ line }) => ({ path, side, line })));
+      if (Buffer.byteLength(JSON.stringify(result)) > 160_000) throw new Error('Search result exceeds tool budget');
       const complete = !result.truncated && !result.unavailablePaths.length;
+      const refs = result.matches.flatMap(({ path, lines }) => lines.map(({ line, text }) =>
+        ({ path, side, line, ...(side === 'base' && complete ? { text: redactText(text) } : {}) })));
       return ledger => ({ data: { evidenceId: register(ledger, { refs, complete, kind: 'search', query, side, pathPrefix }), ...result, complete } });
     }
     case 'submit_review': {

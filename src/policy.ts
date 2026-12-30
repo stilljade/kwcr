@@ -10,10 +10,11 @@ const isWin = process.platform === 'win32';
 const noFollow = isWin ? 0 : (constants.O_NOFOLLOW ?? 0);
 const nonBlock = isWin ? 0 : (constants.O_NONBLOCK ?? 0);
 const idPattern = /^[a-z0-9][a-z0-9_-]{2,63}$/i;
+export const MAX_DIAGNOSTICS_BYTES = 2_097_152;
 
 export const policySchema = z.strictObject({
-  exclude: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
-  rules: z.array(z.string().trim().min(1).max(240)).max(20).optional(),
+  exclude: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
+  rules: z.array(z.string().trim().min(1).max(1000)).max(50).optional(),
   ignoreIds: z.array(z.string().trim().regex(idPattern, 'Invalid ignoreId')).max(500).optional(),
   failOn: z.enum(['p0', 'p1']).optional(),
 });
@@ -81,7 +82,7 @@ function loadBaseline(file: string, explicit?: string[]): SuppressionIds {
 }
 export const loadBaselineIds = (file: string): string[] => [...loadBaseline(file)];
 
-export function formatDiagnostics(rawText: string, changedPaths: readonly string[], maxBytes = 12_288): string {
+export function formatDiagnostics(rawText: string, changedPaths: readonly string[], maxBytes = 32_768): string {
   const header = 'Trusted static diagnostics (verify against source):\n';
   const budget = maxBytes - Buffer.byteLength(header);
   if (budget <= 0) return '';
@@ -93,6 +94,7 @@ export function formatDiagnostics(rawText: string, changedPaths: readonly string
   for (const line of [...relevant, ...other]) {
     let clipped = line;
     if (Buffer.byteLength(clipped) > 1024) {
+      clipped = clipped.slice(0, 1020);
       while (Buffer.byteLength(clipped) > 1020) clipped = clipped.slice(0, Math.max(1, clipped.length - 32));
       clipped += '...';
     }
@@ -154,14 +156,14 @@ export async function prepareReviewInputs(options: {
 
   const sections: string[] = [];
   if (contextPath !== undefined) {
-    const ctx = sanitizeOutbound(redactText(readSafeRegularFile(contextPath, 32_768, 'Context'))).trim();
+    const ctx = sanitizeOutbound(redactText(readSafeRegularFile(contextPath, 131_072, 'Context'))).trim();
     if (ctx) sections.push(ctx);
   }
   if (policy.rules?.length) {
     sections.push('Repository review rules:\n' + policy.rules.map(rule => `- ${sanitizeOutbound(redactText(rule))}`).join('\n'));
   }
   if (diagnosticsPath !== undefined) {
-    const formatted = formatDiagnostics(readSafeRegularFile(diagnosticsPath, 65_536, 'Diagnostics'), filteredFiles.map(f => f.path));
+    const formatted = formatDiagnostics(readSafeRegularFile(diagnosticsPath, MAX_DIAGNOSTICS_BYTES, 'Diagnostics'), filteredFiles.map(f => f.path));
     if (formatted) sections.push(formatted);
   }
 
@@ -219,7 +221,7 @@ const previousSchema = z.object({
   })) }).optional(),
   findings: z.array(z.object({
     id: str.min(1).max(128), severity: z.enum(['P0', 'P1', 'P2']), category: z.enum(categories), status: z.enum(['verified', 'suspected']),
-    symbolOrKey: str.min(1).max(160), triggerAnchor: anchor, impactAnchor: anchor, evidenceIds: ids,
+    symbolOrKey: str.min(1).max(320), triggerAnchor: anchor, impactAnchor: anchor, evidenceIds: ids,
     attribution: z.enum(['introduced', 'worsened', 'pre_existing', 'unknown']), guardCheck: z.object({ checked: z.boolean(), evidenceIds: ids, note: str }),
     change: str, trigger: str, impact: str, regression: str, title: str, recommendation: str,
   })),
@@ -227,7 +229,7 @@ const previousSchema = z.object({
   suppressedCount: z.int().nonnegative().optional(),
 });
 export function loadPreviousReport(file: string) {
-  const raw = readSafeRegularFile(file, 2_097_152, 'Previous report');
+  const raw = readSafeRegularFile(file, 16_777_216, 'Previous report');
   let json: unknown;
   try { json = JSON.parse(raw); } catch { throw new Error('Previous report must be valid JSON'); }
   const parsed = previousSchema.safeParse(json);

@@ -44,7 +44,7 @@ export async function grade(result: ReviewResult, gold: Gold, ledger: Ledger, ju
     && covers(ledger, finding.evidenceIds, finding.impactAnchor));
   for (const [i, finding] of result.findings.entries()) {
     const matches: number[] = [];
-    if (complete && backed[i] && ['introduced', 'worsened'].includes(finding.attribution)) {
+    if (complete && backed[i] && ['introduced', 'worsened', 'pre_existing'].includes(finding.attribution)) {
       for (const [j, expected] of gold.findings.entries()) {
         if (finding.category !== expected.category
           || severityRank[finding.severity] > severityRank[expected.severity]

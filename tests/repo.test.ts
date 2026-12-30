@@ -8,7 +8,7 @@ import { gitLimit, inventoryLimit } from '../src/repo/git.js';
 import { createSource } from '../src/repo/view.js';
 
 test('single-pass git grep supports directory and exact-file pathPrefix, skips benign/sensitive paths, and reuses headTree for fingerprint', async t => {
-  assert.equal(gitLimit, 2 * 1024 * 1024);
+  assert.equal(gitLimit, 4 * 1024 * 1024);
   assert.equal(inventoryLimit, 32 * 1024 * 1024);
 
   const marker = 'targetNeedleToken';
@@ -66,10 +66,10 @@ PATH="\${PATH#*:}" exec git "$@"
       writeFileSync(logPath, '');
       const frequent = await source.search('idle', 'pkg/alpha');
       assert.equal(frequent.matchedFiles, 220);
-      assert.equal(frequent.nextOffset, 30);
-      assert.equal(frequent.fileCounts?.length, 20);
+      assert.equal(frequent.nextOffset, 80);
+      assert.equal(frequent.fileCounts?.length, 60);
       if (instrument) assert.equal(readLog().filter(cmd => cmd === 'grep').length, 1);
-      if (instrument) assert(readLog().filter(cmd => cmd === 'cat-file').length <= 30);
+      if (instrument) assert(readLog().filter(cmd => cmd === 'cat-file').length <= 80);
       writeFileSync(logPath, '');
       const all = await source.search(marker);
       if (instrument) assert.equal(readLog().filter(cmd => cmd === 'grep').length, 1);
@@ -99,11 +99,42 @@ PATH="\${PATH#*:}" exec git "$@"
   }
 });
 
-test('per-file patch fallback isolates an oversized >2 MiB file while keeping normal code files checked with full lines', async t => {
+test('a 7.5 MiB staged diff fits in one patch batch with all five files intact', async t => {
+  const repo = initializeFixture({ base: {}, head: {} });
+  t.after(repo.cleanup);
+  const blob = repo.git(['hash-object', '-w', '--stdin'], ('x'.repeat(1023) + '\n').repeat(1536));
+  repo.git(['update-index', '--index-info'], Array.from({ length: 5 }, (_, i) => `100644 ${blob}\tpart${i}.txt\n`).join(''));
+  const source = await createSource(repo.root, { mode: 'staged' });
+  const log = join(repo.root, '.git/patch-count');
+  if (process.platform !== 'win32') {
+    const bin = join(repo.root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), `#!/bin/sh
+for arg do
+  if [ "$arg" = --patch ]; then printf x >> "$PWD/.git/patch-count"; fi
+done
+PATH="\${PATH#*:}" exec git "$@"
+`, { mode: 0o755 });
+    const previous = process.env.PATH;
+    process.env.PATH = bin + ':' + previous;
+    t.after(() => { if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous; });
+  }
+  const files = await source.diff();
+  assert.equal(files.length, 5);
+  for (const file of files) {
+    assert.equal(file.status, 'checked');
+    assert.equal(file.lines.length, 1536);
+    assert.equal(file.lines.at(-1)?.head, 1536);
+  }
+  assert.deepEqual(source.limitations, []);
+  if (process.platform !== 'win32') assert.equal(readFileSync(log, 'utf8'), 'x');
+});
+
+test('per-file patch fallback isolates an oversized >4 MiB file while keeping normal code files checked with full lines', async t => {
   const renamedBase = `${Array.from({ length: 24 }, (_, i) => `export const item_${i} = ${i};`).join('\n')}\nreturn legacyValue;\n`;
   const renamedHead = `${Array.from({ length: 24 }, (_, i) => `export const item_${i} = ${i};`).join('\n')}\nreturn updatedValue;\n`;
-  const oversizedJson = `{\n${Array.from({ length: 28_000 }, (_, i) => `  "entry_${i}": "${'x'.repeat(80)}",`).join('\n')}\n  "end": true\n}\n`;
-  assert(Buffer.byteLength(oversizedJson) > 2.5 * 1024 * 1024);
+  const oversizedJson = `{\n${Array.from({ length: 48_000 }, (_, i) => `  "entry_${i}": "${'x'.repeat(80)}",`).join('\n')}\n  "end": true\n}\n`;
+  assert(Buffer.byteLength(oversizedJson) > gitLimit);
 
   const repo = initializeFixture({
     base: {
@@ -138,12 +169,11 @@ test('per-file patch fallback isolates an oversized >2 MiB file while keeping no
 
   assert.deepEqual(source.limitations, ['Git patch exceeded the output or execution budget.']);
 
-  // Also verify fallback when both blobs fit under 2 MiB individually, but their combined per-file patch exceeds 2 MiB.
   const makeMediumText = (tag: string) =>
-    Array.from({ length: 14_500 }, (_, i) => `row_${tag}_${i}: ${'payload_'.repeat(10)}`).join('\n') + '\n';
+    Array.from({ length: 29_000 }, (_, i) => `row_${tag}_${i}: ${'payload_'.repeat(10)}`).join('\n') + '\n';
   const mediumBase = makeMediumText('old');
   const mediumHead = makeMediumText('new');
-  assert(Buffer.byteLength(mediumBase) > 1.2 * 1024 * 1024 && Buffer.byteLength(mediumBase) < gitLimit);
+  assert(Buffer.byteLength(mediumBase) > gitLimit / 2 && Buffer.byteLength(mediumBase) < gitLimit);
 
   const patchOverflowCommit = repo.storeSnapshot(
     { 'assets/churn.txt': mediumHead, 'src/normal.ts': 'export const ok = true;\n' },
@@ -161,19 +191,19 @@ test('per-file patch fallback isolates an oversized >2 MiB file while keeping no
 
 test('search sides, word boundaries, ranked counts, offsets and page quotas', async t => {
   const head = Object.fromEntries(Array.from({ length: 12 }, (_, i) =>
-    [`pkg/file${i}.ts`, 'needleMore\n' + 'needle();\n'.repeat(i ? 3 : 5)]));
+    [`pkg/file${i}.ts`, 'needleMore\n' + 'needle();\n'.repeat(i ? 8 : 10)]));
   const repo = initializeFixture({ base: { 'old.ts': 'needle\n' }, head });
   t.after(repo.cleanup);
   const source = await createSource(repo.root, { mode: 'range', base: repo.base, head: repo.head });
   const search = (offset: number) => source.search('needle', 'pkg', undefined, { wordBoundary: true, offset });
   assert.equal((await source.search('needle', undefined, undefined, { side: 'base' })).matches[0].path, 'old.ts');
-  assert.equal((await source.search('needle')).totalMatches, 50);
+  assert.equal((await source.search('needle')).totalMatches, 110);
   const first = await search(0);
-  assert.equal(first.totalMatches, 38);
+  assert.equal(first.totalMatches, 98);
   assert.equal(first.matchedFiles, 12);
-  assert.deepEqual(first.fileCounts?.[0], { path: 'pkg/file0.ts', count: 5 });
+  assert.deepEqual(first.fileCounts?.[0], { path: 'pkg/file0.ts', count: 10 });
   assert.equal(first.matches.length, 10);
-  assert(first.truncated && first.matches.every(m => m.lines.length === 3 && m.lines[0].line === 2));
+  assert(first.truncated && first.matches.every(m => m.lines.length === 8 && m.lines[0].line === 2));
   assert.equal(first.nextOffset, 10);
   const last = await search(first.nextOffset!);
   assert.equal(last.nextOffset, null);
@@ -197,7 +227,7 @@ test('working grep honors disk overrides, deleted and flagged files and fingerpr
   assert.equal(await source.checkFreshness(), false);
 });
 
-test('grep output above 32 MiB falls back to counts and still samples only one page', async t => {
+test('grep counts avoid transporting 32 MiB of output and sample only one page', async t => {
   const repo = initializeFixture({ base: {}, head: {} });
   t.after(repo.cleanup);
   const blob = repo.git(['hash-object', '-w', '--stdin'], ('x'.repeat(1000) + '\n').repeat(1000));
@@ -208,5 +238,5 @@ test('grep output above 32 MiB falls back to counts and still samples only one p
   assert.equal(result.matchedFiles, 35);
   assert.equal(result.nextOffset, 10);
   assert.equal(result.matches.length, 10);
-  assert(result.matches.every(item => item.count === 1000 && item.lines.length === 3));
+  assert(result.matches.every(item => item.count === 1000 && item.lines.length === 8));
 });

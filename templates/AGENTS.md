@@ -7,7 +7,8 @@ Use `kwcr` as a read-only code review gate before committing or opening a merge 
 - After editing code, before committing: `kwcr check --working --json`
 - Before committing when only staged changes should be reviewed: `kwcr check --staged --json`
 - Before opening a merge request: `kwcr check --range <base>..HEAD --json`
-- After fixes, run `kwcr check --range <base>..HEAD --previous auto --json`. Schema 1.3 adds optional `meta` and `reReview`. Use `--previous <file|auto>` for a trusted report or archive discovery. Never combine it with `--baseline`. Check `reReview.resolutions` for open or worsened blockers even when `findings` is empty. Unverified blockers force an incomplete result.
+- After fixes, run `kwcr check --range <base>..HEAD --previous auto --json`. Use `--previous <file|auto>` for a trusted report or archive discovery. Never combine it with `--baseline`. Check `reReview.resolutions` for open or worsened blockers even when `findings` is empty. Unverified blockers force an incomplete result.
+- Schema 1.4 supports optional `meta` and `reReview`. If a retry or interruption leaves `usage.unknownBilling` true, treat `usage.knownCostCny` or `usage.knownCostUsd`, when present, as a single-currency lower bound.
 
 ## Rules for agents
 
@@ -15,7 +16,7 @@ Use `kwcr` as a read-only code review gate before committing or opening a merge 
 2. Set command timeout to at least 180 seconds; a single review usually takes 30–120 seconds.
 3. Before parsing the JSON, check that the major version of `schemaVersion` is `1`. Ignore unknown fields for forward compatibility.
 4. Provide `DEEPSEEK_API_KEY` (or `KWCR_PROVIDER` + `KWCR_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`) through the environment. Never write the key into the repository, prompts, or logs.
-5. Optional flags include `--config FILE` (defaults to `base` `.kwcr.json`), `--baseline FILE` (cannot suppress `secret_leak`), `--diagnostics FILE`, `--sarif`, `--no-shard`, and `--max-steps` / `--max-tokens` / `--max-duration`.
+5. Optional flags include `--config FILE` (defaults to `base` `.kwcr.json`), `--baseline FILE` (cannot suppress `secret_leak`), `--diagnostics FILE`, `--sarif`, `--deep` to bypass fast screening, `--resume` to reuse completed units for the same interrupted review, `--no-shard`, and `--max-steps` / `--max-tokens` / `--max-duration`.
 6. If the same fix round still exits with `1` after at most 3 re-reviews, stop and hand the remaining findings to the user instead of looping forever.
 
 ## Exit code decision table

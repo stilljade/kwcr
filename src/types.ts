@@ -48,8 +48,8 @@ export type FileCoverage = { path: string; status: CoverageStatus; carriedOver?:
 export const hasCoverageGap = ({ status }: FileCoverage): boolean =>
   status === 'skipped_budget' || status === 'skipped_sensitive' || status === 'unsupported_lfs' || status === 'unsupported_submodule';
 export type DiffLine = { kind: '+' | '-' | '='; base?: number; head?: number; text: string };
-export type FileDiff = FileCoverage & { oldPath?: string; deleted: boolean; lines: DiffLine[]; localKeys?: { head: number; digest: string }[] };
-export type SearchOptions = { side?: Side; wordBoundary?: boolean; offset?: number };
+export type FileDiff = FileCoverage & { oldPath?: string; deleted: boolean; lines: DiffLine[]; fragment?: { offset: number; total: number }; localKeys?: { head: number; digest: string }[] };
+export type SearchOptions = { side?: Side; wordBoundary?: boolean; offset?: number; lineOffset?: number; regex?: boolean };
 export type SearchResult = {
   matches: { path: string; count: number; lines: { line: number; text: string }[] }[];
   totalMatches: number;
@@ -57,9 +57,11 @@ export type SearchResult = {
   searchedScope: SearchOptions & { side: Side; pathPrefix?: string };
   matchedFiles?: number;
   nextOffset?: number | null;
+  nextLineOffset?: number | null;
   fileCounts?: { path: string; count: number }[];
   unavailablePaths: string[];
 };
+export type SymbolHits = { matches: { path: string; line: number }[]; truncated: boolean };
 export interface SourceView {
   readonly meta?: Omit<ReviewMeta, 'repoHash' | 'policyHash'>;
   hasHeadFile?(path: string): boolean | undefined;
@@ -71,12 +73,15 @@ export interface SourceView {
   read(path: string, side: Side, signal?: AbortSignal): Promise<string>;
   readRawBase?(path: string, maxBytes: number, signal?: AbortSignal): Promise<string | undefined>;
   search(query: string, pathPrefix?: string, signal?: AbortSignal, options?: SearchOptions): Promise<SearchResult>;
+  searchBatch?(symbols: string[], signal?: AbortSignal): Promise<Map<string, SymbolHits>>;
+  listPaths?(prefix?: string, signal?: AbortSignal): Promise<string[]>;
   listFingerprintPaths(signal?: AbortSignal): Promise<string[]>;
   checkFreshness(signal?: AbortSignal): Promise<boolean>;
 }
 export type Usage = {
   requests: number; promptTokens: number; cacheHitTokens: number; cacheMissTokens: number;
   completionTokens: number; reasoningTokens: number; estimatedCostCny: number | null; estimatedCostUsd: number | null; unknownBilling: boolean;
+  knownCostCny?: number; knownCostUsd?: number;
 };
 export type ToolCall = { id: string; name: string; arguments: string };
 export type CanonicalMessage = {
@@ -88,17 +93,20 @@ export type CanonicalMessage = {
 };
 export type ToolDefinition = { type: 'function'; function: { name: string; description: string; parameters: object } };
 export type StopReason = 'stop' | 'tool_calls' | 'length' | 'content_filter' | 'insufficient_system_resource' | 'aborted' | 'pause_turn';
+export type ModelOverride = { thinking?: boolean; effort?: 'low' | 'high' | 'max' };
 export interface ModelClient {
   complete(messages: readonly CanonicalMessage[], tools: readonly ToolDefinition[], signal: AbortSignal,
-    maxOutputTokens: number, maxAttempts?: number, onAttempts?: (sent: number) => void): Promise<{ message: CanonicalMessage; stopReason: StopReason; usage: Usage }>;
+    maxOutputTokens: number, maxAttempts?: number, onAttempts?: (sent: number) => void, override?: ModelOverride):
+    Promise<{ message: CanonicalMessage; stopReason: StopReason; usage: Usage }>;
 }
 export type Language = 'zh' | 'en';
 export type ReviewOptions = {
   lang?: Language;
   failOn?: 'p0' | 'p1'; context?: string; maxSteps?: number; maxTokens?: number; maxDurationMs?: number;
-  shard?: boolean; reReview?: ReReviewInput;
+  shard?: boolean; reReview?: ReReviewInput; diagnostics?: string;
+  deep?: boolean; resume?: boolean; checkpoint?: { repoHash: string; policyHash: string; model: string; protectedDirs?: string[]; secrets?: string[] };
 };
-export type ReviewEvent = { stage: 'fingerprint' | 'diff' | 'turn' | 'tool' | 'verifier' | 'final'; detail: unknown };
+export type ReviewEvent = { stage: 'fingerprint' | 'diff' | 'turn' | 'tool' | 'verifier' | 'shard' | 'final'; detail: unknown };
 export type ReviewResult = {
   status: 'COMPLETE' | 'PARTIAL' | 'STALE' | 'FAILED';
   exitCode: 0 | 1 | 2 | 3;

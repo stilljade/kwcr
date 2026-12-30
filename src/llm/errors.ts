@@ -25,7 +25,7 @@ export function createRateLimiter() {
   return {
     backoff(header: string | null, attempt: number): number {
       const wait = retryDelay(header, attempt) + (header?.trim() ? 0 : Math.floor(Math.random() * 150));
-      limitedUntil = Math.max(limitedUntil, Date.now() + Math.min(30_000, wait));
+      limitedUntil = Math.max(limitedUntil, Date.now() + Math.min(120_000, wait));
       return wait;
     },
     async wait(signal: AbortSignal, attempts: number): Promise<void> {

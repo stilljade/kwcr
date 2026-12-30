@@ -110,7 +110,7 @@ test('1. fetchBalance emits zero unhandledRejection on timeout and deepseek boun
 test('2. security guard catches JWT, Base64 with slash, DB URIs, passwords, expanded sensitive paths and outbound BiDi', async () => {
   const jwt = ['eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9', 'eyJzdWIiOiIxMjM0NTY3ODkwIiwicm9sZSI6ImFkbWluIn0', 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'].join('.');
   const b64 = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY9';
-  const pgUri = 'postgres://orders_app:Sup3rS3c' + 'retPass9@db.internal:5432/orders';
+  const pgUri = 'postgres://orders_app:Sup3rS3c' + 'retPass9@db.example.invalid:5432/orders';
   const pwd = 'Pr0d_Db_P@ssw0rd_' + '2026_Secure';
   const underscoreKey = 'prod_db_' + 'password_2026_abc';
   const hyphenKey = 'MY-SECRET-' + 'KEY-2026-ABC';
@@ -214,13 +214,13 @@ test('3. newly injected @generated marker on existing file is still reviewed whi
 
 test('4. >80KB single-file diff clears pending via paged get_diff(offset) and cold-cache 429 retry completes within budget', async () => {
   const path = 'src/huge.ts';
-  const rows = Array.from({ length: 1_800 }, (_, i) => ({
+  const rows = Array.from({ length: 3_600 }, (_, i) => ({
     kind: '+' as const,
     head: i + 1,
     text: `export const line_${i} = "${'segment_'.repeat(10)}${i}";`,
   }));
   const fullBytes = Buffer.byteLength(renderDiff({ path, status: 'checked', deleted: false, lines: rows }));
-  assert(fullBytes > 205_000, `expected >200KB diff so it enters pending, got ${fullBytes}`);
+  assert(fullBytes > 400_000, `expected >400KB diff so it enters pending, got ${fullBytes}`);
 
   const source: import('../src/types.js').SourceView = {
     limitations: [],
@@ -329,7 +329,7 @@ test('4. >80KB single-file diff clears pending via paged get_diff(offset) and co
   }
 });
 
-test('5. Git edge cases: sparse-checkout S flag, >2MB fingerprint, 1500-line Myers workingPatch, CRLF no-op and copy fallback', async t => {
+test('5. Git edge cases: sparse-checkout S flag, >4MB fingerprint, 1500-line Myers workingPatch, CRLF no-op and copy fallback', async t => {
   // 5a. Sparse-checkout S-flagged unmaterialized files must not cause false deletions.
   const sparseRepo = initializeFixture({
     base: { 'src/active.ts': 'export const v = 1;\n', 'other/unmaterialized.ts': 'export const hidden = true;\n' },
@@ -344,9 +344,9 @@ test('5. Git edge cases: sparse-checkout S flag, >2MB fingerprint, 1500-line Mye
   assert.deepEqual(sparseDiff.map(f => [f.path, f.deleted]), [['src/active.ts', false]]);
   assert.equal(await sparseSource.checkFreshness(), true);
 
-  // 5b. >2MB oversized file uses head/tail+stat fingerprint and detects tail mutation in checkFreshness.
+  // 5b. >4MB oversized file uses head/tail+stat fingerprint and detects tail mutation in checkFreshness.
   const bigPath = join(sparseRepo.root, 'big.bin');
-  const bigBuf = Buffer.alloc(2.5 * 1024 * 1024, 0x41);
+  const bigBuf = Buffer.alloc(4.5 * 1024 * 1024, 0x41);
   writeFileSync(bigPath, bigBuf);
   const bigSource = await createSource(sparseRepo.root, { mode: 'working' });
   const bigFiles = await bigSource.diff();
@@ -382,7 +382,7 @@ test('5. Git edge cases: sparse-checkout S flag, >2MB fingerprint, 1500-line Mye
 
   // 5e. Copy (change === 'C') per-file fallback when whole-repo patch exceeds 2MB does not drop copied file.
   const sharedBody = Array.from({ length: 30 }, (_, i) => `export const shared_${i} = ${i};`).join('\n');
-  const oversized = `{\n${Array.from({ length: 28_000 }, (_, i) => `  "k_${i}": "${'v'.repeat(80)}",`).join('\n')}\n  "ok": 1\n}\n`;
+  const oversized = `{\n${Array.from({ length: 48_000 }, (_, i) => `  "k_${i}": "${'v'.repeat(80)}",`).join('\n')}\n  "ok": 1\n}\n`;
   const copyRepo = initializeFixture({
     base: { 'src/origin.ts': `${sharedBody}\nexport const tag = "base";\n` },
     head: {
@@ -430,7 +430,7 @@ test('6. search_code marks hit generated/lockfile paths unavailable (complete: f
   assert.deepEqual(unicodeHit.matches, [{ path: 'src/biz.ts', count: 1, lines: [{ line: 1, text: 'const 校验订单 = true;' }] }]);
 });
 
-test('7. verify accepts dedented Python anchors, rejects 0-hit non-defense guard searches, and grader blocks P2 inflation', async t => {
+test('7. verify accepts dedented Python anchors, requires complete zero-hit guard searches, and grader blocks P2 inflation', async t => {
   const pyCode = [
     'def query_user(conn, uid):',
     '    with conn.cursor() as cur:',
@@ -482,9 +482,9 @@ test('7. verify accepts dedented Python anchors, rejects 0-hit non-defense guard
   assert.equal(resSpace.status, 'suspected');
   assert.equal(resIndent.status, 'suspected');
 
-  // Unrelated 0-hit symbol search without defense terms must be rejected by relevantGuard.
-  const [zeroHitRejected] = await verify([makeDraft(dedented, 'zero-hit-symbol', 'searched symbol')], files, source, ledger, () => {});
-  assert.equal(zeroHitRejected.status, 'suspected');
+  ledger.set('partial', { kind: 'search', complete: false, refs: [], query: 'middleware' });
+  const checked = await verify(['zero-hit-symbol', 'partial'].map(id => makeDraft(dedented, id, 'searched symbol')), files, source, ledger, () => {});
+  assert.deepEqual(checked.map(f => f.status), ['verified', 'suspected']);
 
   // Grader rejects inflating expected P2 into blocking P1 or P0.
   const loc = { path: 'app/repo.py', side: 'head' as const, startLine: 3, endLine: 5 };

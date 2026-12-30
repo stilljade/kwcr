@@ -127,7 +127,7 @@ export async function findPreviousReport(root: string, repoRoot: string, protect
     const repoDir = checkedPath(join(checkedPath(root, dirs), archiveName(repo, displayText(basename(repo), apiKey))), dirs);
     privateDir(repoDir);
     const runs = readdirSync(repoDir, { withFileTypes: true }).filter(e => e.isDirectory() && /^\d{4}-\d{2}-\d{2}_\d{6}__/.test(e.name));
-    for (const name of runs.map(e => e.name).sort().reverse().slice(0, 20)) {
+    for (const name of runs.map(e => e.name).sort().reverse()) {
       try {
         const dir = checkedPath(join(repoDir, name), dirs);
         privateDir(dir);
@@ -142,7 +142,7 @@ export async function findPreviousReport(root: string, repoRoot: string, protect
 
 export function saveReviewReport(options: ArchiveOptions):
   { dir: string; markdownPath: string; jsonPath: string; latestMarkdownPath: string; latestJsonPath: string } | { skipped: true; warning?: string } {
-  const { root, explicit, repoRoot, targetLabel, mode, model, result, elapsedMs, apiKey, now = new Date(), maxRuns = 50 } = options;
+  const { root, explicit, repoRoot, targetLabel, mode, model, result, elapsedMs, apiKey, now = new Date(), maxRuns = 200 } = options;
   try {
     const repo = realpathSync.native(repoRoot);
     const protectedDirs = [...options.protectedDirs, repo].map(dir => realpathSync.native(dir));
@@ -159,7 +159,8 @@ export function saveReviewReport(options: ArchiveOptions):
     const verdict = result.status === 'COMPLETE' ? (result.exitCode === 0 ? 'pass' : 'block') : result.status.toLowerCase();
     const markdown = formatArchiveMarkdown(result, { repo: repoName, mode, target, model, verdict, now, elapsedMs }, apiKey, options.lang);
     const json = serializeReportJson(result, apiKey) + '\n';
-    const dir = createRun(repoDir, [timestamp(now), slug(target, 40, mode), mode, verdict].join('__'));
+    const shortTarget = target.replace(/\b([a-f0-9]{7})[a-f0-9]{33}\b/gi, '$1');
+    const dir = createRun(repoDir, [timestamp(now), slug(shortTarget, 40, mode), mode, verdict].join('__'));
     const markdownPath = join(dir, 'report.md'), jsonPath = join(dir, 'report.json');
     try {
       writeNew(openSync(markdownPath, flags, 0o600), markdown);

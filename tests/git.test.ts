@@ -29,8 +29,10 @@ test('four input modes, staged isolation, final working bytes, overlays, and phy
   assert.equal(await staged.read('folder/a.ts', 'head'), 'staged\nremove-me\n');
   assert.match(renderDiff((await range.diff())[0]), /\[-L1\] original\n\[\+L1\] staged\n\[=L2\] remove-me/);
   const files = await work.diff();
-  assert.equal(files[0].path, 'legacy.ts');
-  assert.equal(renderDiff(files[0]), '[-L1] legacy');
+  assert.deepEqual(files.map(file => file.path), ['folder/a.ts', 'legacy.ts', 'new.ts']);
+  const removed = files.find(file => file.path === 'legacy.ts');
+  assert(removed?.deleted);
+  assert.equal(renderDiff(removed), '[-L1] legacy');
   assert.equal(await work.read('folder/a.ts', 'head'), 'final\n');
   assert(!files.some(file => renderDiff(file).includes('staged')));
   assert.equal((await work.search('new-term')).totalMatches, 1);
@@ -193,7 +195,7 @@ test('sanitizes Git environment and never runs repository hooks, fsmonitor, text
 test('rejects sensitive and escaped files, and reports binary, LFS, generated and lockfile coverage', async t => {
   const repo = initializeFixture({ base: {}, head: {
     'package-lock.json': '{}', 'release.sql': 'select 1;\n', 'pointer': 'version https://git-lfs.github.com/spec/v1\n',
-    'binary': 'a\0b', 'sdk.ts': '// @generated\n', '.env.local': 'INTERNAL_SETTING=1', 'long': 'x'.repeat(2001),
+    'binary': 'a\0b', 'sdk.ts': '// @generated\n', '.env.local': 'INTERNAL_SETTING=1', 'long': 'x'.repeat(16_001),
   } });
   t.after(repo.cleanup);
   symlinkSync(join(repo.root, '.git/config'), join(repo.root, 'alias'));
@@ -234,16 +236,17 @@ test('patch parsing handles multiple hunks and marker-looking source text', () =
 
 test('committed search is literal, reports exact line counts and caps returned hits', async t => {
   const repo = initializeFixture({ base: {}, head: {
-    'src/a.ts': 'value .+\n'.repeat(38), 'src/b.ts': 'value\n', '.env': 'value .+\n',
+    'src/a.ts': 'value .+\n'.repeat(88), 'src/b.ts': 'value\n', '.env': 'value .+\n',
   } });
   t.after(repo.cleanup);
   const source = await createSource(repo.root, { mode: 'commit', commit: repo.head });
   const all = await source.search('.+');
-  assert.equal(all.totalMatches, 38);
+  assert.equal(all.totalMatches, 88);
   assert.equal(all.truncated, true);
   assert.deepEqual(all.unavailablePaths, ['.env']);
-  assert.equal(all.matches[0].count, 38);
-  assert.equal(all.matches[0].lines.length, 3);
+  assert.equal(all.matches[0].count, 88);
+  assert.equal(all.matches[0].lines.length, 80);
+  assert.equal(all.nextLineOffset, 80);
   assert.equal((await source.search('.+', 'src/b.ts')).totalMatches, 0);
 });
 
@@ -364,11 +367,13 @@ exec /bin/sleep 4
     const operation = source.search('value', undefined, controller.signal);
     const cancelled = assert.rejects(operation, { name: 'AbortError' });
     let pid = 0;
-    for (let attempt = 0; !pid && attempt < 100; attempt++) {
+    const startDeadline = Date.now() + 5000;
+    while (!pid && Date.now() < startDeadline) {
       try { pid = Number(readFileSync(pidPath, 'utf8')); } catch { /* Wait for the child to write its PID. */ }
       if (!pid) await wait(10);
     }
     assert(pid > 0);
+    assert.doesNotThrow(() => process.kill(pid, 0));
     controller.abort();
     await cancelled;
     const exited = () => {

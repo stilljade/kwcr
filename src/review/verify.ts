@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import type { CodeAnchor, FileDiff, Finding, ReviewEvent, SourceView } from '../types.js';
 import { linesOf, triggerInDiff } from '../repo/diff.js';
 import { hash, redactText, secrets } from '../security/guard.js';
-import { covers, diffEvidence, type Draft, type Ledger } from './tools.js';
+import { covers, diffEvidence, type Draft, type Evidence, type Ledger } from './tools.js';
 
 const normalizeCode = (text: string) => text.replace(/\r\n/g, '\n').replace(/[ \t\r]+$/gm, '').replace(/^\n+|\n+$/g, '');
 export function fingerprintId({ category, symbolOrKey, impactAnchor }: Pick<Finding, 'category' | 'symbolOrKey'> & { impactAnchor: Pick<CodeAnchor, 'path'> & Partial<CodeAnchor> }): string {
@@ -16,68 +16,112 @@ export function fingerprintId({ category, symbolOrKey, impactAnchor }: Pick<Find
   return hash(JSON.stringify(parts)).slice(0, 24);
 }
 
-const lifecycle = 'dispose close cancel abort unmount cleanup destroy finally timeout';
-const defenses: Partial<Record<Draft['category'], string>> = {
-  security_auth_injection: 'auth middleware guard permission role route csrf cors token sanitize escape',
-  concurrency_idempotency: 'unique lock mutex transaction tx atomic constraint index idempoten',
-  schema_gray_compat: 'schema migration table column index compat fallback version',
-  contract_ref_break: 'import export interface type signature override caller',
-  lifecycle_state_bug: lifecycle, io_timeout_resource_leak: lifecycle,
-  partial_failure_state: 'rollback compensat atomic transaction tx',
-  performance_unbounded: 'limit page batch chunk max cap bound',
-  config_infra_risk: 'config env default fallback override limit timeout allowlist whitelist tls ssl healthcheck',
-  logic_null_bounds: 'null nil undefined optional guard check bound length empty range default fallback',
-};
-const common = new Set(('src lib app main test tests java swift dart sql json yaml yml html tsx jsx vue com org function class const var let return export import '
-  + 'from async await new public private static void string number boolean null true false this self def for if else try catch throw default data value name type index mod utils types services insert').split(' '));
-const concepts: Record<string, RegExp> = {
-  auth: /鉴权|认证|授权/, permission: /权限/, middleware: /中间件/, route: /路由/, role: /角色/, token: /令牌/, escape: /转义/,
-  unique: /唯一/, lock: /锁/, mutex: /互斥/, transaction: /事务/, tx: /事务/, atomic: /原子/, constraint: /约束/, index: /索引/, idempoten: /幂等/,
-  schema: /表结构/, migration: /迁移/, column: /字段|列名/, compat: /兼容/, fallback: /回退|兜底/, version: /版本/,
-  import: /导入/, export: /导出/, interface: /接口/, signature: /签名/, caller: /调用方|调用者/,
-  dispose: /释放|销毁/, close: /关闭/, cancel: /取消/, cleanup: /清理/, timeout: /超时/, rollback: /回滚/, compensat: /补偿/,
-  limit: /限额|上限/, page: /分页/, batch: /批量|分批/, bound: /边界|越界/,
-  config: /配置/, env: /环境变量|环境/, default: /默认/, override: /覆盖/, allowlist: /白名单/, whitelist: /白名单/,
-  tls: /证书|加密/, ssl: /证书|加密/, healthcheck: /探针|健康检查/,
-  null: /空指针|空值|判空/, nil: /空指针|空值|判空/, undefined: /未定义|判空/, optional: /可选|空安全/,
-  guard: /守卫|拦截|校验/, check: /校验|检查|判空/, length: /长度/, empty: /非空|空数组|判空/, range: /范围|越界/,
-};
-const words = (text: string) => text.toLowerCase().match(/[a-z][a-z0-9_]*/g) ?? [];
-
 export const mandatory = new Set(['security_auth_injection', 'concurrency_idempotency', 'schema_gray_compat', 'contract_ref_break']);
-const variants: Record<string, RegExp> = {
-  auth: /^(?:authn|authz|authenticate|authenticated|authentication|authorize|authorized|authorization)$/,
-  type: /^(?:types|typing)$/, idempoten: /^(?:idempotent|idempotency|idempotence)$/,
-  compensat: /^(?:compensate|compensation|compensating)$/, compat: /^(?:compatible|compatibility)$/,
-};
-const tokens = (s: string) => words(s.replace(/([a-z])([A-Z])/g, '$1 $2').replaceAll('_', ' '));
-
-function relevantGuard(draft: Draft, ledger: Ledger, id: string): boolean {
-  const entry = ledger.get(id);
-  if (!entry || (entry.kind === 'read' && entry.totalLines === 0) || (entry.kind === 'search' && entry.complete !== true)) return false;
-  const anchors = [draft.triggerAnchor, draft.impactAnchor];
-  const paths = new Set(anchors.map(a => a.path));
-  const referenced = entry.refs.some(ref => paths.has(ref.path));
-  if (entry.kind === 'diff') return !mandatory.has(draft.category) && (referenced || paths.has(entry.path));
-  if (entry.kind === 'search' && referenced) return true;
-  const sameFile = entry.kind === 'read' && (referenced || paths.has(entry.path ?? ''));
-  if (sameFile && entry.refs.some(ref => anchors.some(a => ref.path === a.path
-    && ref.line >= a.startLine - 40 && ref.line <= a.endLine + 40))) return true;
-
-  // A distant read must stand on its text alone, never its own filename.
-  const identifiers = new Set(words(draft.symbolOrKey));
-  if (!sameFile) for (const path of paths) identifiers.add(posix.parse(path).name.toLowerCase());
-  const text = entry.kind === 'search' ? entry.query ?? '' : sameFile ? entry.text ?? '' : [entry.path, entry.text].join(' ');
-  const hasIdentifier = words(text).some(word => word.length >= 3 && !common.has(word) && identifiers.has(word));
-  if (entry.kind !== 'search' && hasIdentifier) return true;
-  if (entry.kind === 'search' && entry.refs.length > 0 && hasIdentifier) return true;
-  const evidence = tokens(text), note = tokens(draft.guardCheck.note);
-  return defenses[draft.category]?.split(' ').some(key => {
-    const has = (word: string) => word === key || variants[key]?.test(word);
-    return evidence.some(has) && (note.some(has) || concepts[key]?.test(draft.guardCheck.note));
-  }) ?? false;
+const namedDeclaration = /^(?:class|interface|object|struct|enum|type|fun(?:\s*<[^<>]+>)?|def|fn|func(?:\s*\([^)]*\))?|function(?:\s*\*)?|val|var|const|let|trait)\s+(?:[\w$]+\.)*([\w$]+)/;
+const modifiers = new RegExp('^(?:(?:' + [
+  /public|private|protected|static|final|abstract|override|export|default|async|suspend|open|internal|declare|readonly|virtual/,
+  /pub(?:\((?:crate|super)\))?|unsafe|extern(?:\s+"[^"]+")?|const(?=\s+(?:unsafe\s+)?fn\b)|class(?=\s+func\b)/,
+  /mutating|nonisolated|convenience|required|lazy|lateinit|inline|operator|infix/,
+].map(pattern => pattern.source).join('|') + ')\\s+)+');
+const statement = /^(?:if|for|while|switch|catch|return|throw|new|super|this|await|yield|import|from|case|else)\b/;
+function declares(line: string, symbol: string, path: string, nextLine = ''): boolean {
+  const raw = line.trim();
+  if (/^(?:\/\/|\/\*|\*|#|<!--)/.test(raw)) return false;
+  if (/\bid\s*=\s*["']@\+id\/([\w$]+)["']/.exec(raw)?.[1] === symbol) return true;
+  if (/^export\s*\{/.test(raw)) {
+    return raw.slice(raw.indexOf('{') + 1).split('}')[0].split(',').some(item => item.trim().split(/\s+as\s+/).at(-1) === symbol);
+  }
+  const code = raw.replace(modifiers, '');
+  if (namedDeclaration.exec(code)?.[1] === symbol) return true;
+  const member = code.replace(/^(?:(?:class|interface|struct|object)\s+[\w$]+|type\s+[\w$]+\s*=)\s*\{\s*/, '').replace(modifiers, '');
+  if (statement.test(member)) return false;
+  if (namedDeclaration.exec(member)?.[1] === symbol) return true;
+  if (member !== raw && /^([\w$]+)\??\s*[:;=]/.exec(member)?.[1] === symbol) return true;
+  const typescript = /\.[cm]?tsx?$/.test(path);
+  if (typescript && /^([\w$]+)\??\s*:\s*[a-zA-Z_$][\w$.\[\]<>? |&]*;/.exec(member)?.[1] === symbol) return true;
+  if (/\.pyi?$/.test(path) && /^(\w+)\s*:\s*[a-zA-Z_][\w.]*(?:\[[^\]]+\])?(?:\s*=.*)?$/.exec(member)?.[1] === symbol) return true;
+  if (path.endsWith('.go')) {
+    if (/^(?:go|defer)\b/.test(member)) return false;
+    if (/^(\w+)\s+(?:\[\]|\*)*[\w.]+$/.exec(member)?.[1] === symbol) return true;
+    return /^(\w+)\s*\([^()]*\)\s+(?:\([^()]+,[^()]+\)|\*?[\w.]+)$/.exec(member)?.[1] === symbol;
+  }
+  if (/^(?:<[^<>]+>\s+)?[\w$<>\[\].?]+\s+([\w$]+)\s*(?=[(;={])/.exec(member)?.[1] === symbol) return true;
+  const method = /^([\w$]+)(?:\s*<[^<>]+>)?\s*\(/.exec(member);
+  if (method?.[1] !== symbol) return false;
+  const params = member.slice(method[0].length);
+  if (!params.includes(')')) return member !== raw || (typescript && /^\s*[\w$]+\??\s*:/.test(params || nextLine));
+  return /^(?:[^()]|\([^()]*\))*\)\s*[:{]/.test(params);
 }
-
+const typeHeader = /\b(?:class|interface|struct|object|enum|type|trait|impl|extension)\s+([\w$]+)/;
+function memberInType(rows: string[], path: string, owner: string, symbol: string, allowed: Set<number>) {
+  const scopes: (string | undefined)[] = [];
+  const last = [...allowed].at(-1)!;
+  let pending: string | undefined, blockComment = false;
+  const python = /\.pyi?$/.test(path);
+  let indent = -1;
+  for (const [index, row] of rows.entries()) {
+    if (index >= last) break;
+    const line = row.replace(/\/\*|\*\/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\/.*|[^"'/*]+|./g, token => {
+      if (token === '/*') blockComment = true;
+      if (token === '*/') { blockComment = false; return ''; }
+      return blockComment || /^["']|^\/\//.test(token) ? '' : token;
+    });
+    const cited = allowed.has(index + 1);
+    if (python) {
+      if (line.trim() && line.search(/\S/) <= indent) pending = undefined;
+      if (/^\s*class\s/.test(line)) { pending = typeHeader.exec(line)?.[1]; indent = line.search(/\S/); }
+      if (cited && pending === owner && declares(line, symbol, path)) return true;
+      continue;
+    }
+    if (cited && /^\s*func\s*\(\s*(?:\w+\s+)?\*?(\w+)\)/.exec(line)?.[1] === owner && declares(line, symbol, path)) return true;
+    for (const [part, text, brace] of line.matchAll(/([^{}]*)([{}]|$)/g)) {
+      if (cited && scopes.at(-1) === owner && declares(part, symbol, path, rows[index + 1])) return true;
+      pending = typeHeader.exec(text)?.[1] ?? pending;
+      if (brace === '{') scopes.push(pending);
+      if (brace === '}') scopes.pop();
+      if (brace || text.includes(';')) pending = undefined;
+    }
+  }
+  return false;
+}
+async function contractGuard(draft: Draft, files: FileDiff[], entries: Evidence[], source: SourceView, signal?: AbortSignal, diagnostics = '') {
+  const impact = draft.impactAnchor;
+  const names = draft.symbolOrKey.replace(/<[^<>]+>/g, '').split('(', 1)[0].trim().split(/[.:#/]+/);
+  const symbol = names.pop();
+  if (!symbol || !/^[\w$]+$/.test(symbol)) return false;
+  const usage = impact.code.replace(/\bas[?!]?\s+([\w$.]+)\s*\)/g, ' $1').replace(/\(\s*([A-Z][\w$]*)\)\s*\w+\s*\)/g, ' $1');
+  const receiver = new RegExp(`(?<![\\w$])([\\w$]+)(?:\\([^()]*\\))?\\s*(?:\\??\\.|::)\\s*${symbol.replaceAll('$', '\\$')}(?![\\w$])`).exec(usage)?.[1];
+  const variable = receiver?.replaceAll('$', '\\$');
+  const inferred = variable && (/^[A-Z]/.test(variable) ? receiver :
+    new RegExp(`\\b${variable}\\s*(?::|=)\\s*(?:new\\s+)?(?:[\\w$]+\\.)*([A-Z][\\w$]*)`).exec(usage)?.[1]
+    ?? new RegExp(`\\b([A-Z][\\w$]*)\\s+${variable}\\b`).exec(usage)?.[1]);
+  const qualifier = names.at(-1);
+  if (inferred && qualifier && /^[A-Z]/.test(qualifier) && qualifier !== inferred) return false;
+  const owner = inferred ?? qualifier;
+  if (diagnostics.split('\n').some(line => {
+    const at = line.indexOf(impact.path);
+    if (at < 0 || (at && !/[\s/\\]/.test(line[at - 1]))) return false;
+    const message = line.slice(at + impact.path.length);
+    const n = Number(/^(?::\s*\(?|\()(\d+)\b/.exec(message)?.[1]);
+    return n >= impact.startLine && n <= impact.endLine && /\berror\b|^e:/i.test(line) && message.match(/[\w$]+/g)?.includes(symbol);
+  })) return true;
+  for (const entry of entries) {
+    if (entry.kind === 'search' || !entry.refs.length) continue;
+    const { path, side } = entry.kind === 'read' ? entry.refs[0] : entry.refs.find(ref => ref.side === 'base') ?? {};
+    if (!path || !side) continue;
+    if (entry.kind === 'read' && entry.text !== undefined && !entry.text.includes(symbol)) continue;
+    const cited = new Set(entry.refs.filter(r => r.side === side).map(r => r.line));
+    const candidates = entry.kind === 'read' ? entry.refs.filter(r => r.path !== impact.path || r.side !== impact.side || r.line < impact.startLine || r.line > impact.endLine).map(r => r.line)
+      : files.find(f => f.path === entry.path)?.lines.flatMap(r => r.kind === '-' && r.base && cited.has(r.base) && r.text.includes(symbol) ? [r.base] : []) ?? [];
+    if (!candidates.length) continue;
+    try {
+      const rows = linesOf(await source.read(path, side, signal));
+      if (owner ? memberInType(rows, path, owner, symbol, new Set(candidates))
+        : candidates.some(n => n > 0 && declares(rows[n - 1] ?? '', symbol, path, rows[n]))) return true;
+    } catch { signal?.throwIfAborted(); }
+  }
+  return false;
+}
 function matchingCode(actualText: string, submittedText: string): boolean {
   const actual = normalizeCode(actualText), submitted = normalizeCode(submittedText);
   if (actual === submitted) return true;
@@ -98,46 +142,40 @@ function matchingCode(actualText: string, submittedText: string): boolean {
   }
   return false;
 }
-
 async function realAnchor(source: SourceView, anchor: CodeAnchor, signal?: AbortSignal): Promise<boolean> {
   try {
     const rows = linesOf((await source.read(anchor.path, anchor.side, signal)).replace(/\r\n/g, '\n'));
     const selected = rows.slice(anchor.startLine - 1, anchor.endLine);
-    return selected.length === anchor.endLine - anchor.startLine + 1
-      && matchingCode(redactText(selected.join('\n')), redactText(anchor.code));
-  } catch {
-    signal?.throwIfAborted();
-    return false;
-  }
+    return selected.length === anchor.endLine - anchor.startLine + 1 && matchingCode(redactText(selected.join('\n')), redactText(anchor.code));
+  } catch { signal?.throwIfAborted(); return false; }
 }
 
 export async function verify(drafts: Draft[], files: FileDiff[], source: SourceView, ledger: Ledger,
-  emit: (event: ReviewEvent) => void, signal?: AbortSignal): Promise<Finding[]> {
-  const findings: Finding[] = [];
-  const changedPaths = new Set(files.map(file => file.path));
+  emit: (event: ReviewEvent) => void, signal?: AbortSignal, diagnostics?: string): Promise<Finding[]> {
+  const findings: Finding[] = [], changedPaths = new Set(files.map(file => file.path));
   for (const draft of drafts) {
     const { triggerAnchor: trigger, impactAnchor: impact, evidenceIds: ids, guardCheck } = draft;
     const changed = files.some(file => triggerInDiff(file, trigger));
     const obsolete = impact.side === 'base' && files.some(file => !file.deleted && triggerInDiff(file, impact));
     const physical = changed && !obsolete && ids.every(id => ledger.has(id)) && covers(ledger, ids, trigger) && covers(ledger, ids, impact)
       && await realAnchor(source, trigger, signal) && await realAnchor(source, impact, signal);
-    const attribution = draft.attribution === 'introduced' || draft.attribution === 'worsened';
-    const required = mandatory.has(draft.category);
-    let guards = guardCheck.checked
-      ? guardCheck.evidenceIds.every(id => ledger.has(id)) && guardCheck.evidenceIds.some(id => relevantGuard(draft, ledger, id))
-      : !required;
-    if (guards && draft.category === 'contract_ref_break' && !changedPaths.has(impact.path)) {
-      const readIds = [...ids, ...guardCheck.evidenceIds].filter(id => ledger.get(id)?.kind === 'read');
-      guards = covers(ledger, readIds, impact);
-    }
-    const status = physical && attribution && guards ? 'verified' : 'suspected';
-    const id = fingerprintId(draft);
+    const cited = [...new Set([...ids, ...guardCheck.evidenceIds])];
+    const impactRead = covers(ledger, cited.filter(id => ledger.get(id)?.kind === 'read'), impact);
+    const attribution = draft.attribution === 'introduced' || draft.attribution === 'worsened' ||
+      (draft.attribution === 'pre_existing' && impactRead && trigger.side === 'head' && impact.side === 'head'
+        && posix.dirname(trigger.path) === posix.dirname(impact.path) && (trigger.path !== impact.path || trigger.endLine < impact.startLine || impact.endLine < trigger.startLine)
+        && files.some(file => file.path === trigger.path && file.lines.some(row => row.kind === '+' && row.head && row.head >= trigger.startLine && row.head <= trigger.endLine)));
+    const guards = guardCheck.evidenceIds.every(id => {
+      const entry = ledger.get(id);
+      return entry && (entry.kind !== 'search' || entry.refs.length > 0 || entry.complete === true);
+    }) && (draft.category !== 'contract_ref_break' || (physical && (changedPaths.has(impact.path) || impactRead)
+      && await contractGuard(draft, files, cited.map(id => ledger.get(id)!), source, signal, diagnostics)));
+    const status = physical && attribution && guards ? 'verified' : 'suspected', id = fingerprintId(draft);
     findings.push({ ...draft, id, status });
     emit({ stage: 'verifier', detail: { id, status, physical, attribution, guards } });
   }
   return findings;
 }
-
 export function localFindings(files: FileDiff[], ledger: Ledger): Finding[] {
   const findings: Finding[] = [];
   for (const file of files) {
@@ -173,7 +211,6 @@ export function localFindings(files: FileDiff[], ledger: Ledger): Finding[] {
   }
   return findings;
 }
-
 const credential = /\b(?:secrets?|credentials?|api[ _-]?keys?|tokens?|private[ _-]?keys?|passwords?)\b|密钥|凭证|凭据|令牌|密码/i;
 const hardcoded = /hard[ -]?cod|\b(?:plaintext|embedded|literal|committed)\b|硬编|写死|明文/i;
 const exposure = /\b(?:expos\w*|leak\w*)\b|泄露|暴露/;
@@ -188,28 +225,91 @@ const independentVulnerability = new RegExp([
   /\bbypass(?:es|ed|ing)?\s+(?:the\s+)?(?:auth(?:entication|ori[sz]ation)?|permissions?|token validation)\b/,
   /注入|越权|绕过|未授权|未认证|权限提升|提权|命令执行|远程代码执行|路径穿越|目录遍历|跨站/,
 ].map(pattern => pattern.source).join('|'), 'i');
-const nearOrOverlaps = (a: CodeAnchor, b: CodeAnchor, distance: number) => a.path === b.path && a.side === b.side
-  && a.startLine <= b.endLine + distance && b.startLine <= a.endLine + distance;
+function nearOrOverlaps(a: CodeAnchor, b: CodeAnchor, distance: number) {
+  return a.path === b.path && a.side === b.side
+    && a.startLine <= b.endLine + distance
+    && b.startLine <= a.endLine + distance;
+}
+
 const overlaps = (a: CodeAnchor, b: CodeAnchor) => nearOrOverlaps(a, b, 0);
+const verifiedFirst = (a: Finding, b: Finding) => Number(b.status === 'verified') - Number(a.status === 'verified');
+const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+
+function compareAnchor(a: CodeAnchor, b: CodeAnchor) {
+  return compareText(a.path.normalize('NFC'), b.path.normalize('NFC'))
+    || compareText(a.side, b.side)
+    || a.startLine - b.startLine
+    || a.endLine - b.endLine;
+}
+
+function triggerCode(item: Finding) {
+  return normalizeCode(item.triggerAnchor.code)
+    .split('\n')
+    .map(row => row.trimStart())
+    .join('\n')
+    .normalize('NFC');
+}
+
+function duplicatesSecret(finding: Finding, secretLines: CodeAnchor[]) {
+  if (finding.category !== 'security_auth_injection') return false;
+  if (!secretLines.some(line => overlaps(line, finding.triggerAnchor))) return false;
+  const { title, change, trigger, impact, regression } = finding;
+  return [title, change].some(text => (credential.test(text) && hardcoded.test(text)) || credentialExposure.test(text))
+    && ![title, change, trigger, impact, regression].some(text => independentVulnerability.test(text));
+}
+
+type Entry = { item: Finding; id: string };
+
+function resolveCollisions(base: string, bucket: Entry[], used: Set<string>) {
+  if (bucket.length < 2) return;
+  bucket.sort(({ item: a }, { item: b }) =>
+    verifiedFirst(a, b)
+    || compareAnchor(a.triggerAnchor, b.triggerAnchor)
+    || compareAnchor(a.impactAnchor, b.impactAnchor)
+    || compareText(triggerCode(a), triggerCode(b))
+  );
+  for (const entry of bucket.slice(1)) {
+    const trigger = entry.item.triggerAnchor;
+    const parts = [base, trigger.path.normalize('NFC'), trigger.side, triggerCode(entry.item)];
+    let id = hash(JSON.stringify(parts)).slice(0, 24);
+    for (let n = 0; used.has(id); n++) {
+      const coordinates = [...parts, trigger.startLine, trigger.endLine, ...(n ? [n] : [])];
+      id = hash(JSON.stringify(coordinates)).slice(0, 24);
+    }
+    used.add(id);
+    entry.id = id;
+  }
+}
 
 export function deduplicate(findings: Finding[]): Finding[] {
-  const secretLines = findings.filter(item => item.category === 'secret_leak' && item.status === 'verified'
-    && item.severity === 'P0').map(item => item.triggerAnchor);
-  const ordered = findings.slice().sort((a, b) =>
-    Number(b.status === 'verified') - Number(a.status === 'verified') || a.severity.localeCompare(b.severity));
-  const unique = new Map<string, Finding>();
+  const secretLines = findings
+    .filter(item => item.category === 'secret_leak' && item.status === 'verified' && item.severity === 'P0')
+    .map(item => item.triggerAnchor);
+  const ordered = findings.slice().sort((a, b) => verifiedFirst(a, b) || a.severity.localeCompare(b.severity));
+  const unique: Entry[] = [];
+  const buckets = new Map<string, Entry[]>();
+
   for (const finding of ordered) {
-    if (finding.category === 'security_auth_injection'
-      && secretLines.some(line => overlaps(line, finding.triggerAnchor))
-      && [finding.title, finding.change].some(text =>
-        (credential.test(text) && hardcoded.test(text)) || credentialExposure.test(text))
-      && ![finding.title, finding.change, finding.trigger, finding.impact, finding.regression]
-        .some(text => independentVulnerability.test(text))) continue;
-    if (unique.has(finding.id)) continue;
-    if (finding.category !== 'secret_leak' && [...unique.values()].some(kept =>
-      kept.category === finding.category && overlaps(kept.triggerAnchor, finding.triggerAnchor)
-      && nearOrOverlaps(kept.impactAnchor, finding.impactAnchor, 3))) continue;
-    unique.set(finding.id, finding);
+    if (duplicatesSecret(finding, secretLines)) continue;
+    const { triggerAnchor, impactAnchor, category, id } = finding;
+    const base = category !== 'secret_leak' && /^[a-f0-9]{24}$/.test(id) ? fingerprintId(finding) : id;
+    const duplicate = category === 'secret_leak'
+      ? buckets.has(base)
+      : unique.some(({ item, id: keptId }) =>
+        item.category === category
+        && overlaps(item.triggerAnchor, triggerAnchor)
+        && (keptId === base || nearOrOverlaps(item.impactAnchor, impactAnchor, 3))
+      );
+    if (duplicate) continue;
+    const entry = { item: finding, id: base };
+    unique.push(entry);
+    if (!buckets.has(base)) buckets.set(base, []);
+    buckets.get(base)!.push(entry);
   }
-  return [...unique.values()].sort((a, b) => a.severity.localeCompare(b.severity));
+
+  const used = new Set(buckets.keys());
+  for (const [base, bucket] of buckets) resolveCollisions(base, bucket, used);
+  return unique
+    .map(({ item, id }) => id === item.id ? item : { ...item, id })
+    .sort((a, b) => a.severity.localeCompare(b.severity));
 }

@@ -36,6 +36,9 @@ export function initializeFixture(fixture: Fixture, directory = process.cwd()) {
       const oid = git(['hash-object', '-w', '--stdin'], expand(text));
       git(['update-index', '--add', '--cacheinfo', `100644,${oid},${path}`]);
     }
+    return storeIndex(message, parents);
+  }
+  function storeIndex(message: string, parents: string[]): string {
     const tree = git(['write-tree']);
     const identity = 'Fixture <fixture@example.invalid> 1000000000 +0000';
     const data = `tree ${tree}\n${parents.map(parent => `parent ${parent}\n`).join('')}`
@@ -53,7 +56,7 @@ export function initializeFixture(fixture: Fixture, directory = process.cwd()) {
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, expand(text));
     }
-    return { root, base, head, git, cleanup, storeSnapshot };
+    return { root, base, head, git, cleanup, storeSnapshot, storeIndex };
   } catch (error) {
     cleanup();
     throw error;

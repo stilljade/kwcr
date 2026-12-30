@@ -1,13 +1,12 @@
 import { hasLink } from '../security/paths.js';
-import { dirname } from 'node:path';
-import { searchSource, safePath } from './search.js';
+import { binaryPath, searchBatch, searchSource, safePath } from './search.js';
 import { createHash } from 'node:crypto';
 import { constants, lstatSync, realpathSync } from 'node:fs';
 import { lstat, mkdtemp, open, readlink, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join, posix, sep, win32 } from 'node:path';
+import { dirname, join, posix, sep, win32 } from 'node:path';
 import { hasCoverageGap, type FileDiff, type Side, type SourceView } from '../types.js';
-import { hash, localKeyLines, sensitive } from '../security/guard.js';
+import { hash, localKeyLines, redactPayload, sensitive } from '../security/guard.js';
 import { git, gitBytes, gitDiff, gitLimit, gitOrderArgs, inventoryLimit, type GitOptions } from './git.js';
 import { classify, hot, isGeneratedPath, parsePatch, workingPatch } from './diff.js';
 
@@ -63,7 +62,9 @@ const generatedNote = 'Generated marker newly added to existing file; reviewed a
 const nul = (value: string) => value.split('\0').filter(Boolean);
 const absent: Disk = { mode: '', text: '', digest: '' };
 const ignoreLimit = 64 * 1024;
-const inventoryBudget: GitOptions = { maxBuffer: inventoryLimit, timeout: 15_000 };
+const inventoryBudget: GitOptions = { maxBuffer: inventoryLimit, timeout: 60_000 };
+const patchBudget: GitOptions = { maxBuffer: 8 * 1024 * 1024, timeout: 60_000 };
+const binaryAsset = (path: string) => binaryPath(path) && classify(path, '') === 'checked';
 
 async function userIgnore(path: string): Promise<Buffer | undefined> {
   try {
@@ -188,6 +189,7 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
   const initialUntracked = working ? await untracked() : '';
   const initialTracked = working && base ? await rawWorking() : '';
   const initialFlagged = working ? await flaggedPaths() : [];
+  const extra = [...initialFlagged, ...nul(initialUntracked)];
   const workPaths = new Set([...baseTree.keys(), ...headTree.keys(), ...nul(initialUntracked)]);
   const snapshots = new Map<string, Disk>();
 
@@ -206,6 +208,9 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
       if (stat.isDirectory()) return absent;
       if (!stat.isFile()) return { ...absent, mode: '120000', digest: 'special' };
       const mode = !isWin && (stat.mode & 0o100) ? '100755' : '100644';
+      if (stat.size > gitLimit && binaryAsset(path)) {
+        return { mode, text: '', oversized: true, digest: hash(`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`) };
+      }
       const file = await open(full, openFlags);
       try {
         const opened = await file.stat();
@@ -271,6 +276,9 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
     if (!entry?.mode) throw new Error('File does not exist in snapshot');
     const known = classify(path, '', entry.mode);
     if (known !== 'checked') throw new SkippedFile(known);
+    if (binaryPath(path) && ('text' in entry ? entry.oversized : (entry.size ?? Number(await run(['cat-file', '-s', entry.oid], active))) > gitLimit)) {
+      throw new SkippedFile('skipped_binary');
+    }
     const text = 'text' in entry ? entry.text : await object(entry, active);
     let status = ('oversized' in entry && entry.oversized) ? 'skipped_budget' : classify(path, text, entry.mode);
     if (side === 'head' && status === 'skipped_generated' && !isGeneratedPath(path)) {
@@ -278,7 +286,7 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
       const basePath = cachedDiff?.find(f => f.path === path)?.oldPath ?? path;
       const baseEntry = baseTree.get(basePath);
       if (baseEntry?.mode.startsWith('100') && classify(basePath, '', baseEntry.mode) === 'checked') {
-        const baseText = await object(baseEntry, active);
+        const baseText = (baseEntry.size ?? 0) > gitLimit && binaryAsset(basePath) ? '' : await object(baseEntry, active);
         if (classify(basePath, baseText, baseEntry.mode) !== 'skipped_generated') {
           status = classify(path, text, entry.mode, { existingNonGenerated: true });
         }
@@ -295,15 +303,15 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
       const left = baseTree.get(path), right = await snapshot(path, active);
       if (!left && !right.mode) continue;
       let before = '';
-      let leftLoaded = false, sameBytes = false;
+      let sameBytes = false;
       let status: FileDiff['status'] = !safePath(path) ? 'skipped_sensitive' : 'checked';
+      const oldBinary = left?.mode.startsWith('100') && (left.size ?? 0) > gitLimit && binaryAsset(path);
       try {
-        if (safePath(path) && left && /^(100|120000)/.test(left.mode)) {
+        if (!oldBinary && safePath(path) && left && /^(100|120000)/.test(left.mode)) {
           const bytes = await gitBytes(root, ['cat-file', 'blob', left.oid], active);
           sameBytes = !right.oversized && hash(bytes) === right.digest;
           if (left.mode === right.mode && sameBytes) continue;
           before = bytes.toString('utf8');
-          leftLoaded = true;
           if (left.mode === right.mode && !right.oversized && status === 'checked'
               && !before.includes('\ufffd') && !right.text.includes('\ufffd')
               && !before.includes('\x00') && !right.text.includes('\x00')
@@ -314,9 +322,9 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
         status = 'skipped_budget';
       }
       if (status === 'checked') {
-        const oldStatus = left ? classify(path, leftLoaded ? before : '', left.mode) : 'checked';
-        const existingNonGenerated = Boolean(left?.mode.startsWith('100')) && leftLoaded && oldStatus !== 'skipped_generated';
-        const newStatus = right.oversized ? 'skipped_budget'
+        const oldStatus = oldBinary ? 'skipped_binary' : left ? classify(path, before, left.mode) : 'checked';
+        const existingNonGenerated = Boolean(left?.mode.startsWith('100')) && oldStatus !== 'skipped_generated';
+        const newStatus = right.oversized ? (binaryAsset(path) ? 'skipped_binary' : 'skipped_budget')
           : classify(path, right.text, right.mode || left?.mode, { existingNonGenerated });
         if (existingNonGenerated && newStatus === 'checked' && classify(path, right.text, right.mode) === 'skipped_generated') {
           if (!limitations.includes(generatedNote)) limitations.push(generatedNote);
@@ -326,8 +334,7 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
       }
       const file: FileDiff = { path, status, deleted: !right.mode, lines: [] };
       try {
-        if (right.oversized) file.status = 'skipped_budget';
-        else if (status === 'checked') file.lines = sameBytes ? modeChange(left!.mode, right.mode) : workingPatch(before, right.text);
+        if (status === 'checked') file.lines = sameBytes ? modeChange(left!.mode, right.mode) : workingPatch(before, right.text);
         else if (right.mode.startsWith('100')) recordLocalKeys(file, before, right.text);
       } catch {
         file.status = 'skipped_budget';
@@ -369,22 +376,26 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
         });
       }
     }
-    const size = (entry?: Entry) => entry?.size ?? (entry ? sizes.get(entry.oid) : undefined);
-    const oversized = (entry?: Entry) => entry?.mode.startsWith('100') && (size(entry) ?? Infinity) > gitLimit;
+    const sizeStatus = (path: string, entry?: Entry) => {
+      if (!entry?.mode.startsWith('100')) return;
+      const size = entry.size ?? sizes.get(entry.oid);
+      if (size === undefined || size > gitLimit) return size !== undefined && binaryAsset(path) ? 'skipped_binary' : 'skipped_budget';
+    };
     let budgetGap = false, unmatchedPatch = false;
     const targets = await Promise.all(entries.map(async ({ oldMode, newMode, change, from, path }): Promise<PatchTarget> => {
       active?.throwIfAborted();
       const left = baseTree.get(from), right = headTree.get(path);
       const file: FileDiff = { path, oldPath: from === path ? undefined : from, deleted: change === 'D', status: 'checked', lines: [] };
       const result = { file, from, contentChanged: false };
+      const oldKnown = sizeStatus(from, left) ?? classify(from, '', oldMode);
+      const newKnown = sizeStatus(path, right) ?? classify(path, '', newMode);
       if (!safePath(path) || !safePath(from)) file.status = 'skipped_sensitive';
-      else if (oversized(left) || oversized(right) || (from !== path && oversized(headTree.get(from)))) {
+      else if (oldKnown === 'skipped_budget' || newKnown === 'skipped_budget' || (from !== path && sizeStatus(from, headTree.get(from)) === 'skipped_budget')) {
         file.status = 'skipped_budget';
         budgetGap = true;
       } else {
         try {
-          const oldKnown = classify(from, '', oldMode), newKnown = classify(path, '', newMode);
-          const probeOld = oldKnown === 'checked' || (!file.deleted && newKnown === 'checked' && !hasCoverageGap({ path: from, status: oldKnown }));
+          const probeOld = oldKnown === 'checked' || (oldKnown !== 'skipped_binary' && !file.deleted && newKnown === 'checked' && !hasCoverageGap({ path: from, status: oldKnown }));
           const oldText = probeOld ? await object(left, active) : '';
           const oldStatus = probeOld ? classify(from, oldText, oldMode) : oldKnown;
           const existingNonGenerated = Boolean(left?.mode.startsWith('100')) && oldStatus !== 'skipped_generated';
@@ -399,7 +410,7 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
           if (skippedMove && localKeyLines(newText, path).size) file.status = 'skipped_sensitive';
           result.contentChanged = oldText !== newText;
           if (file.status === 'checked' && left && right && left.oid === right.oid && oldMode !== newMode) file.lines = modeChange(oldMode, newMode);
-          if (probeOld) recordLocalKeys(file, oldText, newText);
+          if (probeOld || oldKnown === 'skipped_binary') recordLocalKeys(file, oldText, newText);
         } catch {
           active?.throwIfAborted();
           file.status = 'skipped_budget';
@@ -409,7 +420,8 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
       return result;
     }));
 
-    let retries = 200;
+    const candidates = targets.filter(entry => entry.file.status === 'checked' && entry.contentChanged);
+    let retries = Math.max(200, candidates.length * 2);
     const skip = (target: PatchTarget) => {
       target.file.status = 'skipped_budget';
       budgetGap = true;
@@ -420,7 +432,7 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
       let patch: string;
       try {
         patch = await run([...patchCommand, '--patch', '--no-relative', '--unified=3', '--src-prefix=a/', '--dst-prefix=b/',
-          ...target, '--', ...paths], active);
+          ...target, '--', ...paths], active, false, patchBudget);
       } catch {
         active?.throwIfAborted();
         if (batch.length === 1 || retries < 2) {
@@ -449,7 +461,13 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
         const header = patchHeader(entry);
         const matches = chunks.get(header);
         try {
-          if (counts.get(header) === 1 && matches?.length === 1) entry.file.lines = parsePatch(matches[0]);
+          if (counts.get(header) === 1 && matches?.length === 1) {
+            if (Buffer.byteLength(matches[0]) + 'diff --git '.length > gitLimit) {
+              skip(entry);
+              continue;
+            }
+            entry.file.lines = parsePatch(matches[0]);
+          }
           if (!entry.file.lines.some(line => line.kind !== '=')) {
             entry.file.status = 'skipped_budget';
             unmatchedPatch = true;
@@ -459,7 +477,6 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
         }
       }
     }
-    const candidates = targets.filter(entry => entry.file.status === 'checked' && entry.contentChanged);
     // A smaller path set can re-enable rename detection skipped by the full raw diff.
     const plain = candidates.filter(entry => entry.from === entry.file.path);
     for (const batch of patchBatches(plain)) await loadPatches(batch, plainCommand);
@@ -530,9 +547,11 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
       try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
       catch { throw new Error(`Invalid UTF-8 in base ${path}`); }
     },
+    searchBatch: (symbols, request) => searchBatch(symbols, activeSignal(request), {
+      rev: head, cached: staged, paths: headTree.keys(), runInventory, extra, snapshot,
+    }),
     search(query, pathPrefix, request, options) {
-      const left = options?.side === 'base';
-      const diskHead = working && !left;
+      const left = options?.side === 'base', diskHead = working && !left;
       return searchSource(query, pathPrefix, activeSignal(request), options, {
         rev: left ? base : head, cached: staged && !left, runInventory, read,
         paths: left ? baseTree.keys() : diskHead ? workPaths : headTree.keys(),
@@ -543,8 +562,19 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
           const status = classify(path, entry.text, entry.mode);
           return (status === 'skipped_generated' || status === 'skipped_lockfile') && matches(entry.text);
         },
-        extra: diskHead ? [...initialFlagged, ...nul(initialUntracked)] : [],
+        extra: diskHead ? extra : [],
       });
+    },
+    async listPaths(prefix, request) {
+      activeSignal(request)?.throwIfAborted();
+      if (prefix && !safePath(prefix)) throw new Error('Invalid path prefix');
+      const removed = new Set<string>();
+      const raw = nul(initialTracked);
+      for (let i = 0; i < raw.length; i += 2) if (raw[i].endsWith(' D')) removed.add(raw[i + 1]);
+      const paths = [...(working ? workPaths : headTree.keys())].filter(path =>
+        (!prefix || path === prefix || path.startsWith(prefix + '/')) && safePath(path) && !sensitive(path)
+        && (!working || (snapshots.has(path) ? !!snapshots.get(path)!.mode : !removed.has(path))));
+      return redactPayload(paths, [], true).sort();
     },
     async listFingerprintPaths(request) {
       const active = activeSignal(request);

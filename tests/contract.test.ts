@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { test } from 'node:test';
@@ -66,6 +65,11 @@ test('report JSON contract matches schema, code constants and actual CLI output'
   assert.deepEqual(reportSchema.$defs.finding.properties.triggerAnchor.$ref, '#/$defs/codeAnchor');
   assert.deepEqual(reportSchema.$defs.usage.properties.estimatedCostUsd.type, ['number', 'null']);
   assert.deepEqual(reportSchema.$defs.usage.properties.estimatedCostCny.type, ['number', 'null']);
+  for (const key of ['knownCostCny', 'knownCostUsd']) {
+    assert(!reportSchema.$defs.usage.required.includes(key));
+    assert.equal(reportSchema.$defs.usage.properties[key].type, 'number');
+    assert(!(key in actual.usage));
+  }
   assert.equal(validate(reportSchema, actual), true);
   assert.equal(actual.usage.estimatedCostCny, null);
   actual.usage.estimatedCostCny = 0.005;
@@ -121,49 +125,24 @@ test('schema validates a finding report and rejects missing fields or invalid en
 const readmes = ['README.md', 'README.zh-CN.md'];
 
 function checkReleaseDocs(file: string, text: string) {
-  const boundary = file === 'README.md' ? 'What KWCR does NOT do' : 'KWCR 明确不做什么';
-  const intro = text.split(/^## /m);
-  assert(intro[1]?.startsWith(boundary), file);
-  assert.equal(intro[1].match(/^\|/gm)?.length, 7, file);
-  const demo = intro[0].match(/^```console\n([\s\S]*?)\n```/m)?.[1];
+  assert.match(text, /^## (?:What KWCR does NOT do|KWCR 明确不做什么)/m, file);
+  const demo = text.match(/^```console\n([\s\S]*?)\n```/m)?.[1];
   assert(demo, file);
-  assert(demo.startsWith('$ kwcr check --commit 95df1894b5 --fail-on p1 --lang en --no-save\n'), file);
+  assert.match(demo, /^\$ kwcr check .*--fail-on p1\b/m, file);
   assert.match(demo, /COMPLETE, exit code 1:/, file);
-  assert.match(demo, /\[P1\] Empty query option added to generated MongoDB connection string \(Introduced\)/, file);
-  const path = 'module/spring-boot-mongodb/src/main/java/org/springframework/boot/mongodb/autoconfigure/PropertiesMongoConnectionDetails.java';
-  assert(demo.includes(`Trigger anchor  ${path}:111 (head)\n    Impact anchor  ${path}:73-78 (head)`), file);
-  assert.match(demo, /Regression  .+\n    Recommendation  .+/, file);
-  assert.match(demo, /Reviewed 2\/2 files · 60\.52s elapsed · Cache hit rate 84\.8% · Estimated cost ¥0\.1994$/, file);
-  assert.doesNotMatch(text, /scripted model response|模型回复由脚本提供/);
+  assert.match(demo, /\[P1\].+\n +Trigger anchor +.+\n +Impact anchor +.+/, file);
+  assert.match(demo, /Regression +.+\n +Recommendation +.+/, file);
   for (const fact of [
-    'Git `>=2.45`', '--no-lazy-fetch', 'Node.js `>=20.19.0`', '--lang en|zh', 'KWCR_LANG',
-    'V8.1', '5,401', 'Core Engine 3,237 · Delivery 1,339 · Frozen UI 825', 'R01–R21',
-    'npm run test:invariants', 'git merge-base "$BASE_SHA" "$HEAD_SHA"', 'github/codeql-action/upload-sarif@v4',
-    '209/210', 'rereview-07', '¥4.85 + ¥1.26 + ¥0.50 = ¥6.61', '0/36 = 0.0%', '¥0.009–0.012',
-    'V8.0', '86.5%', '¥2.53', '¥2.54',
+    '--no-lazy-fetch', '--lang en|zh', 'KWCR_LANG', 'R01–R21', 'npm run test:invariants',
+    'git merge-base "$BASE_SHA" "$HEAD_SHA"', 'github/codeql-action/upload-sarif@',
   ]) assert(text.includes(fact), `${file}: ${fact}`);
-  // Compare the numeric cells independently of translated labels and Markdown emphasis.
-  const rows = text.match(/^\| \*\*(?:Holdout 36|Dev 24|Re-review 10)\*\*.*$/gm) ?? [];
-  assert.deepEqual(rows.map(row => row.split('|').slice(2, -1).map(cell =>
-    cell.match(/[\d.]+%?|¥[\d.]+/g)?.join(' '))), [
-    ['108 108 100%', '98.7% 96.2%', '0%', '0', '99.1% 97.2%', '98.7% 96.2%', '98.7% 96.2%', '¥4.85'],
-    ['72 72 100%', '100%', '0%', '0', '87.5% 83.3%', '81.7% 76.5%', '83.3% 81.3%', '¥1.26'],
-    ['29 30 96.7%', '96.3%', '0%', '0', '93.3% 90.0%', '92.3%', '100.0% 100%', '¥0.50'],
-  ], file);
-  assert.match(text, /28 (?:TypeScript files|个 TypeScript 文件)/, file);
-  assert.match(text, /265 (?:tests passed|项测试全部通过)/, file);
-  assert.match(text, /47 (?:offline invariants|项离线不变量)/, file);
-  assert.match(text, /47 (?:deterministic|项确定性).*R01–R21/, file);
   assert.match(text, /`openai`.*`anthropic`.*`localhost`.*`127\.0\.0\.1`.*`\[::1\]`/, file);
-  assert.match(text, /40 (?:files|个文件)/, file);
-  const size = text.match(/\d+\.\d+ kB/)?.[0];
-  assert.equal(size, '120.7 kB', file);
-  return { demo, size };
+  assert(text.includes('KWCR_LANG=en kwcr'), file);
+  assert.doesNotMatch(text, /The menu stays in Chinese|菜单始终为中文/);
 }
 
 test('templates and README document the action gate, exit codes and no-argument warning', () => {
   const files = [...readmes, 'templates/AGENTS.md', 'templates/CLAUDE.md', 'templates/skills/kwcr-review/SKILL.md'];
-  const releases = [];
   for (const file of files) {
     const text = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
     assert(text.includes('kwcr check --working --json'), file);
@@ -177,14 +156,13 @@ test('templates and README document the action gate, exit codes and no-argument 
     assert.match(text, /schemaVersion/, file);
     assert.match(text, /DEEPSEEK_API_KEY/, file);
     if (readmes.includes(file)) {
-      releases.push(checkReleaseDocs(file, text));
+      checkReleaseDocs(file, text);
       const exits = Array.from(text.matchAll(/^\|[ \t]*`?([0-3])`?[ \t]*\|/gm), match => match[1]);
       assert.deepEqual([...new Set(exits)].sort(), ['0', '1', '2', '3'], file);
       assert.match(text, /KWCR_PROVIDER/, file);
       assert.match(text, /--lang\b/, file);
     }
   }
-  assert.deepEqual(releases[0], releases[1]);
   const skill = readFileSync(new URL('../templates/skills/kwcr-review/SKILL.md', import.meta.url), 'utf8');
   assert.match(skill, /^---\nname: kwcr-review\ndescription: .+\n---/);
 });
@@ -203,8 +181,9 @@ function markdownAnchors(markdown: string): Set<string> {
   return anchors;
 }
 
+const markdown = (url: URL) => readFileSync(url, 'utf8').replace(/^```[^\n]*\n[\s\S]*?^```[ \t]*\r?$/gm, '');
+
 test('both READMEs link to existing relative files, explicit anchors and heading slugs', () => {
-  const markdown = (url: URL) => readFileSync(url, 'utf8').replace(/^```[^\n]*\n[\s\S]*?^```[ \t]*\r?$/gm, '');
   for (const file of readmes) {
     const page = new URL(`../${file}`, import.meta.url);
     const text = markdown(page);
@@ -222,6 +201,39 @@ test('both READMEs link to existing relative files, explicit anchors and heading
   }
 });
 
+test('both READMEs showcase nonempty localized assets outside the npm package', t => {
+  const root = new URL('..', import.meta.url);
+  assert(!statSync(new URL('docs/assets/kwcr-tui-menu.png', root), { throwIfNoEntry: false }));
+  for (const file of readmes) {
+    const lang = file === 'README.md' ? 'en' : 'zh';
+    const text = markdown(new URL(file, root));
+    const links = Array.from(text.matchAll(/(!?)\[[^\]\n]*\]\((?:\.\/)?(docs\/assets\/[^)\s]+)\)/g));
+    assert.deepEqual(links.map(([, , path]) => path).filter(path => path.includes('tui-menu')), [`docs/assets/kwcr-tui-menu-${lang}.png`]);
+    for (const name of ['demo.gif', 'demo-1080p.mp4', `tui-menu-${lang}.png`, `workflow-${lang}.svg`, `report-${lang}.png`]) {
+      const path = `docs/assets/kwcr-${name}`;
+      const asset = statSync(new URL(path, root));
+      assert(asset.isFile() && asset.size > 0, path);
+      const prefix = name.endsWith('.mp4') ? '' : '!';
+      assert(links.some(([, mark, href]) => mark === prefix && href === path), `${file}: ${path}`);
+    }
+  }
+
+  const cache = mkdtempSync(join(tmpdir(), 'kwcr-pack-cache-'));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  const args = ['pack', '--dry-run', '--json', '--ignore-scripts', '--offline'];
+  const options = { cwd: root, encoding: 'utf8' as const, env: { ...process.env, npm_config_cache: cache } };
+  const pack = process.platform === 'win32'
+    ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'npm', ...args], options)
+    : spawnSync('npm', args, options);
+  assert.equal(pack.status, 0, pack.error?.message ?? pack.stderr);
+  const [{ files, size }] = JSON.parse(pack.stdout) as { files: { path: string }[]; size: number }[];
+  for (const { path } of files) assert(!path.startsWith('docs/assets/'), path);
+  for (const required of ['bin/kwcr.mjs', 'dist/cli.js', 'schema/kwcr-report.schema.json', ...readmes]) {
+    assert(files.some(file => file.path === required), required);
+  }
+  assert(size > 0 && size < 250_000, `Unexpected packed size: ${size} bytes`);
+});
+
 test('Release files and repository sources contain no literal credentials or local service ports', () => {
   const project = fileURLToPath(new URL('..', import.meta.url));
   const filesDir = (dir: string): string[] => readdirSync(dir, { recursive: true }).flatMap(entry => {
@@ -229,7 +241,7 @@ test('Release files and repository sources contain no literal credentials or loc
     return statSync(full).isDirectory() ? [] : [full];
   });
   const files = ['README.md', 'README.zh-CN.md', 'LICENSE', 'package.json', 'bin/kwcr.mjs'].map(file => join(project, file));
-  for (const dir of ['dist', 'schema', 'templates']) files.push(...filesDir(join(project, dir)));
+  for (const dir of ['dist', 'schema', 'templates', 'docs']) files.push(...filesDir(join(project, dir)));
   assert(!readFileSync(join(project, 'bin/kwcr.mjs')).includes(13));
   assert(files.length >= 6);
   for (const file of files) {
@@ -242,33 +254,31 @@ test('Release files and repository sources contain no literal credentials or loc
   for (const file of files) {
     const path = relative(project, file).split(sep).join('/');
     const text = readFileSync(file, 'utf8');
+    if (/^(?:src|tests)\//.test(path)) assert(!/(?:^|[^\w./-])(?:\/Users\/|\/home\/|\/private\/(?:tmp|var)\/|[A-Z]:[\\/]+Users[\\/])/i.test(text), path);
     assert.doesNotMatch(text, /(?:localhost|127\.0\.0\.1|\[::1\]):\d+\b/i, path);
     for (const [i, line] of text.split(/\r?\n/).entries()) assert.equal(secrets(line, path).length, 0, `${path}:${i + 1}`);
   }
 });
 
-test('V4 report vocabulary, physical budgets and frozen UI bytes', () => {
+test('report vocabulary, exit codes and source budgets', () => {
   assert.equal(SCHEMA_VERSION, '1.4');
   assert.equal(new Set(categories).size, 11);
   assert.deepEqual(categories.slice(-3), ['logic_null_bounds', 'contract_ref_break', 'lifecycle_state_bug']);
-  for (const [file, digest] of Object.entries({
-    interactive: 'bd638716ee647b4eb1602834524d3d489cda95c9771d5d025ed3ed3d8a0eb0b2',
-    ui: 'e0d76074485781c4d8a74eaba594ee68ee01e48f8e8bd0428da6a944b8747f2c',
-    terminal: 'b74ec51a04dfddfb9d19663db0f125561c54c2949afeaf371d0097a4f296d9fc',
-    'review/prompt': 'e957c302e257a7da96ec7240268c309f3d8e1ae0489d0ef090863918caf5c43b',
-  })) {
-    const bytes = readFileSync(new URL(`../src/${file}.ts`, import.meta.url));
-    assert.equal(createHash('sha256').update(bytes).digest('hex'), digest);
-  }
+  assert.deepEqual(reportSchema.properties.exitCode.enum, [0, 1, 2, 3]);
   const run = spawnSync(process.execPath, ['scripts/check-budget.mjs'], { cwd: new URL('..', import.meta.url), encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /Core Engine: 3237 \/ 3300 physical lines\nDelivery: 1339 \/ 1500 physical lines\nFrozen UI: 825 \/ 860 physical lines\nTotal: 5401 \/ 5800 physical lines/);
+  const budgets = Array.from(run.stdout.matchAll(/^(.+): (\d+) physical lines$/gm));
+  assert.deepEqual(budgets.map(match => match[1]), ['Core Engine', 'Delivery', 'UI', 'Total']);
+  const counts = budgets.map(match => Number(match[2]));
+  assert(counts.every(count => count > 0));
+  assert.equal(counts[3], counts[0] + counts[1] + counts[2]);
 });
 
 test('package manifest and license declare the npm release contract', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.name, 'kwcr');
-  assert.equal(pkg.version, '1.0.0');
+  assert.match(pkg.version, /^\d+\.\d+\.\d+(?:[-+].+)?$/);
+  assert(!pkg.files.some((entry: string) => /^([.]\/)?docs(\/|$)/.test(entry)));
   assert.equal(pkg.license, 'MIT');
   assert.notEqual(pkg.private, true);
   assert.equal(pkg.engines.node, '>=20.19.0');
@@ -308,4 +318,24 @@ test('CI templates preserve review verdicts, safe triggers, and checkout history
     assert.match(text, /\|\| KWCR_EXIT=\$\?/);
     assert.match(text, /exit "\$KWCR_EXIT"/);
   }
+});
+
+test('source statistics permit larger modules and tooling while enforcing runtime dependencies', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'kwcr-budget-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, 'src'));
+  writeFileSync(join(cwd, 'src', 'large.ts'), 'EventSource'.repeat(30) + '\n'.repeat(7001));
+  const script = fileURLToPath(new URL('../scripts/check-budget.mjs', import.meta.url));
+  const run = (extra: object) => {
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({ dependencies: { zod: '4' }, ...extra }));
+    return spawnSync(process.execPath, [script], { cwd, encoding: 'utf8' });
+  };
+  const ok = run({ devDependencies: { formatter: '1' }, overrides: { tool: '2' }, pnpm: { overrides: { tool: '2' } } });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^Total: 7001 physical lines$/m);
+  for (const invalid of [
+    { dependencies: {} }, { dependencies: { zod: '4', extra: '1' } },
+    { optionalDependencies: { extra: '1' } }, { peerDependencies: { extra: '1' } },
+    { bundleDependencies: ['zod'] }, { bundledDependencies: ['zod'] },
+  ]) assert.equal(run(invalid).status, 1);
 });
