@@ -1,6 +1,6 @@
 import { safePath } from './repo/search.js';
 import { priorLocation } from './review/rereview.js';
-import { redactPayload } from './security/guard.js';
+import { redactPayload, toSecrets, type SecretInput } from './security/guard.js';
 import { categories, type CodeAnchor, type ReviewResult } from './types.js';
 import { appVersion } from './ui.js';
 
@@ -23,7 +23,7 @@ const toPhysicalLocation = (anchor: CodeAnchor) => ({
   region: { startLine: anchor.startLine, endLine: anchor.endLine, snippet: { text: anchor.code } },
 });
 
-export function formatSarif(result: ReviewResult, key = ''): string {
+export function formatSarif(result: ReviewResult, key: SecretInput = ''): string {
   const openSeverity = new Map<string, 'P0' | 'P1'>();
   for (const { prevId, status, severity } of result.reReview?.resolutions ?? []) {
     if ((status === 'still_open' || status === 'worsened') && openSeverity.get(prevId) !== 'P0') openSeverity.set(prevId, severity);
@@ -32,7 +32,7 @@ export function formatSarif(result: ReviewResult, key = ''): string {
     const severity = openSeverity.get(finding.id);
     return finding.status === 'verified' && severity && severity < finding.severity ? { ...finding, severity } : finding;
   });
-  const clean = redactPayload({ ...result, findings }, [key], true);
+  const clean = redactPayload({ ...result, findings }, key, true);
   const rules = categories.map(id => ({ id, shortDescription: { text: ruleDescriptions[id] } }));
   const results = clean.findings.map(finding => ({
     ruleId: finding.category,
@@ -58,7 +58,7 @@ export function formatSarif(result: ReviewResult, key = ''): string {
     const { prevId, status, severity, category, symbolOrKey } = resolution;
     if (verified.has(prevId) || status === 'fixed') return [];
     const anchor = priorLocation(resolution);
-    const path = anchor && anchor.path !== key && redactPayload(anchor.path, [key], true);
+    const path = anchor && !toSecrets(key).includes(anchor.path) && redactPayload(anchor.path, key, true);
     const physicalLocation = anchor && path && safePath(path) && !/^[a-z]:|[\ud800-\udfff]/iu.test(path)
       ? { artifactLocation: { uri: path.split('/').map(encodeURIComponent).join('/') }, region: { startLine: anchor.startLine, endLine: anchor.endLine } }
       : { artifactLocation: { uri: '.' } };
@@ -85,7 +85,7 @@ export function formatSarif(result: ReviewResult, key = ''): string {
         },
       }],
     }],
-  }, [key], true);
+  }, key, true);
 
   return JSON.stringify(document, null, 2);
 }

@@ -1,14 +1,16 @@
-import { allowsKeyless, configLanguage, loadConfig, saveConfig } from './config.js';
+import { allowsKeyless, configLanguage, loadConfig, saveConfig, settingsFromValues, type SavedCustomProfile } from './config.js';
 import { browse, previewFrame, type Preview } from './report.js';
 import type { Effort, Language } from './types.js';
 import { fetchBalance, isLoopbackEndpoint, safeEndpoint, type BalanceInfo } from './llm/deepseek.js';
+import { customModels, defaultUrls, fetchModels, validInput, type ModelListResult } from './llm/providers.js';
+import { configSecrets } from './security/guard.js';
 import { git } from './repo/git.js';
 import {
   createPrompt, createScreen, decodeKey, menuKey, pickRaw as pickTerminal,
   reduceSelection, waitNextAction as waitForInput, type Frame, type PickOptions,
 } from './terminal.js';
 import {
-  account, canvas, createPager, dashboard, masthead, compareBase, probeBases, displayText, displayWidth, formatThinking,
+  account, canvas, createPager, dashboard, masthead, compareBase, probeBases, clipCols, displaySetting, displayText, displayWidth, formatModelBadge, formatThinking,
   maskKey, palette, probeRepo, wrapCols, useColor, type RepoSummary,
 } from './ui.js';
 
@@ -47,6 +49,7 @@ type MenuOptions = {
   columns?: number; rows?: number; color?: boolean;
   onReview?: (label: string) => void;
   balance?: BalanceInfo;
+  loadModels?: (cfg: Settings) => Promise<ModelListResult>;
   loadBalance?: (cfg: Settings) => Promise<BalanceInfo | undefined>;
 };
 const menus = {
@@ -60,14 +63,21 @@ const menus = {
   ],
 };
 const models = ['deepseek-flash', 'deepseek-v4-pro'];
-const validInput = (value: string) => Boolean(value) && !/[\s\p{Control}]/u.test(value) && !/^(['"]).*\1$/.test(value);
+type Protocol = SavedCustomProfile['provider'];
+const clearTiers = { KWCR_FAST_MODEL: undefined, KWCR_FAST_EFFORT: undefined, KWCR_DEEP_MODEL: undefined, KWCR_DEEP_EFFORT: undefined };
+const activeProfile = ({ provider, model, apiKey, baseUrl, thinking, effort, routing }: Settings): SavedCustomProfile | undefined =>
+  provider && provider !== 'deepseek' ? {
+    provider, model, apiKey: apiKey || undefined, baseUrl, thinking, effort, fastModel: routing?.fast?.model,
+    fastEffort: routing?.fast?.thinking === false ? 'off' : routing?.fast?.effort,
+    deepModel: routing?.deep?.model, deepEffort: routing?.deep?.effort,
+  } : undefined;
 const marked = (notes: string[], active: number) => notes.map((note, i) => i === active ? `✓ ${note}` : note);
 export async function selectAction(config: Settings, ask: Prompt, save: typeof saveConfig, options: MenuOptions = {}): Promise<string[] | undefined> {
   const { probe = probeRepo, signal, reload, write = () => {}, columns = 80, rows = 40, color = false } = options;
   const style = palette(color);
   const t = (zh: string, en: string) => config.lang === 'en' ? en : zh;
   const menu = () => menus[config.lang ?? 'zh'];
-  const nav = createPager(), fit = (text: string) => displayText(text, config.apiKey);
+  const nav = createPager(), fit = (text: string) => displaySetting(text, config);
   let repo = options.repo;
   let balance = options.balance;
   let repoArgs: string[] = [];
@@ -83,10 +93,11 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     save(values);
     config = reload?.() ?? { ...config, ...settings };
   };
+  let deepSeekDefaults: Partial<Settings> = isDeepSeek(config) ? config : { apiKey: '', thinking: true, effort: undefined };
   const saveModel = (model: string) => {
     const switching = !isDeepSeek(config);
     update({ KWCR_PROVIDER: undefined, KWCR_BASE_URL: undefined, KWCR_MODEL: undefined, KWCR_API_KEY: undefined, DEEPSEEK_MODEL: model },
-      { provider: undefined, baseUrl: undefined, apiKey: switching ? '' : config.apiKey, model });
+      switching ? { ...deepSeekDefaults, lang: config.lang, provider: undefined, routing: undefined, baseUrl: deepSeekDefaults.baseUrl, savedCustom: activeProfile(config), model } : { model });
     if (switching) balance = undefined;
     notify(t('✓ 模型已切换为 ', '✓ Switched model to ') + (config.model ?? models[0]));
   };
@@ -106,6 +117,8 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     }
     notify(t('✓ 界面与输出语言：中文', '✓ Interface & output language: English'));
   };
+  const keySummary = () => !config.apiKey.trim() && allowsKeyless(config)
+    ? t('本地免密钥', 'Local keyless') : maskKey(config.apiKey, config.lang);
   const keyPrompt = async (initial: boolean) => {
     const deepseek = isDeepSeek(config);
     const vendorKey = deepseek && !config.baseUrl && !process.env.KWCR_API_KEY;
@@ -116,7 +129,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       : t(`${label}（输入隐藏，Esc 返回）`, `${label} (hidden, Esc Back)`);
     for (;;) {
       const key = await ask(prompt, true);
-      if (!required && (!key || key === '\x1b')) return;
+      if (key === '\x1b' || !required && !key) return;
       if (!validInput(key)) continue;
       update(vendorKey ? { DEEPSEEK_API_KEY: key, KWCR_API_KEY: undefined } : { KWCR_API_KEY: key }, { apiKey: key });
       balance = await options.loadBalance?.(config);
@@ -142,7 +155,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
   const review = (arg: string, label: string, range?: [string,string]): Plan => ({ arg, label, range });
   const run = ({ arg, label }: Plan) => {
     if (signal?.aborted) return;
-    options.onReview?.(displayText(label, config.apiKey));
+    options.onReview?.(fit(label));
     return ['check', ...repoArgs, arg];
   };
   const chooseBase = ({ name, ahead, mergeBase }: RepoSummary['bases'][number], ref = 'HEAD', title = t('当前分支', 'current branch')) => {
@@ -150,19 +163,20 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     warn(t(`无新增提交，请选择其他基线或审查最新提交（${title}相对 ${name}）。`,
       `No new commits on ${title} vs ${name}. Pick another base or review the latest commit.`));
   };
-  let quit = false;
-  const pick = async (items: string[], title: string, { meta = () => [], main = false }:
-    { meta?: () => string[]; main?: boolean } = {}) => {
+  const pick = async (items: string[], title: string, { meta = () => [], main = false, initial = 0, hint = '' }:
+    { meta?: () => string[]; main?: boolean; initial?: number; hint?: string } = {}) => {
     const page = createPager();
     if (options.pick) return options.pick(items, title, {
+      initial,
       action(key) { if (page.move(key)) return 'draw'; page.reset(); },
       render: (index, _, window, size) => {
         const { w, p, finish } = canvas(size?.columns ?? columns, size?.rows ?? rows, color,'reader');
         const start = window?.start ?? 0, end = window?.end ?? items.length, notes = meta();
-        const room = (size?.rows ?? rows) - (end - start + 3);
+        const room = (size?.rows ?? rows) - (end - start + 3 + Number(!!status));
         const lines = [p.brand('◈ ') + p.bold(fit(title))];
         if (room >= 2) lines.push('');
-        for (let i = start; i < end; i++) lines.push(row(items[i], notes[i], i === index, w));
+        for (let i = start; i < end; i++) lines.push(row(items[i], notes[i], i === index, w, true));
+        if (status) lines.push(paintStatus(fit(status)));
         if (room >= 1) lines.push('');
         const pager = window ? `${index + 1}/${items.length} · ` : '';
         const hint = t('↑↓ 移动  Enter 确认  Esc 返回', '↑↓ Move  Enter Select  Esc Back');
@@ -171,29 +185,46 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       },
     });
     const notes = meta();
-    const lines = main && repo ? [...masthead(color), t('◉ 严格只读','◉ Read-only') + '  ' + account(config,balance).accountFull,
-      repo.isGit ? fit(repo.name + ' · ' + repo.branch) : t('未在 Git 仓库（按 r 指定）','No Git repo (press r)')] : [];
+    const lines = main && repo && rows >= 22 && columns >= 66 ? [...masthead(false), t('◉ 严格只读','◉ Read-only') + '  ' + fit(account(config,balance).accountFull),
+      repo.isGit ? fit(repo.name + ' · ' + (repo.branch === '未提交' ? t('未提交', 'unborn') : repo.branch)) : t('未在 Git 仓库（按 r 指定）','No Git repo (press r)')] : [];
     lines.push(fit(title));
+    if (hint) lines.push(fit(hint));
     if (main && repo && !repo.isGit) notes.splice(0, 5, t('请选择仓库','Select a repository'), '', '', '', '');
     items.forEach((name, i) => {
       if (main && i === 5) lines.push(t('运行配置', 'Configuration'));
-      lines.push('  ' + fit(`${i + 1}) ${name}  ${notes[i] ?? ''}`));
+      const label = '  ' + fit(`${i + 1}) ${name}`), note = fit(notes[i] ?? '');
+      if (note && displayWidth(label + note) + 2 >= columns) lines.push(label, '     ' + note);
+      else lines.push(label + '  ' + note);
     });
-    if (status) lines.push(paintStatus(fit(status)));
-    write(lines.join('\n') + '\n');
+    if (status) lines.splice(lines.length >= rows - 2 ? 1 : lines.length, 0, fit(status));
+    const pageSize = Math.max(1, rows - 2);
+    const print = (start: number) => {
+      const slice = lines.slice(start, start + pageSize).map(line => clipCols(line, columns - 1));
+      if (lines.length > pageSize) slice.push(t('p 上页 · n 下页', 'p Previous · n Next'));
+      write(slice.join('\n') + '\n');
+    };
+    let start = 0;
+    print(start);
     for (;;) {
-      const answer = (await ask(t('请选择 [1]', 'Select [1]'))).trim();
+      const answer = (await ask(t(`请选择 [${initial + 1}]`, `Select [${initial + 1}]`))).trim();
+      if (answer === 'n' || answer === 'p') {
+        if (answer === 'p') start = Math.max(0, start - pageSize);
+        else if (start + pageSize < lines.length) start += pageSize;
+        print(start);
+        continue;
+      }
       if (/^[1-9]\d*$/.test(answer) && Number(answer) <= items.length) return Number(answer) - 1;
       const key = decodeKey(answer || '\r');
-      if (key === 'quit') { quit = true; return; }
+      if (key === 'quit') { if (main) return; continue; }
       if (main && key === 'cancel') continue;
-      const result = reduceSelection(0, menuKey(key, main), items.length);
+      const result = reduceSelection(initial, menuKey(key, main), items.length);
       if (result.cancelled || result.confirmed !== undefined) return result.confirmed;
     }
   };
-  const row = (name: string, note = '', focused: boolean, w: number) => {
+  const row = (name: string, note = '', focused: boolean, w: number, stack = false) => {
     const label = fit(name), value = fit(note);
-    const padding = ' '.repeat(Math.max(value ? 2 : 0, w - displayWidth(label + value) - 3));
+    const space = w - displayWidth(label + value) - 3;
+    const padding = stack && value && space < 2 ? '\n    ' : ' '.repeat(Math.max(value ? 2 : 0, space));
     if (focused) return style.brand('▌') + style.activeRow(' ' + label + padding + value + ' ');
     return '  ' + label + padding + (value.startsWith('✓') ? style.ok(value) : style.muted(value));
   };
@@ -236,39 +267,258 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     if (!signal?.aborted) return compare(root, target.ref, t('分支 ', 'branch ') + target.name, candidates);
   };
   const selectModel = async () => {
-    const modelIndex = models.indexOf(config.model ?? models[0]);
-    const custom = config.provider === 'openai';
-    const items = [...models, t('自定义模型名称…', 'Custom model name…'), t('OpenAI-compatible 自定义接入…', 'OpenAI-compatible endpoint…')];
-    const index = await pick(items, menu()[5], { meta: () => marked([
-      t('推荐 · 快速经济', 'Recommended · Fast, low cost'), t('旗舰深度推理', 'Advanced reasoning'), '',
-      custom ? t('自定义端点', 'Custom endpoint') : 'OpenAI / Ollama / OpenRouter',
-    ], custom ? 3 : modelIndex < 0 ? 2 : modelIndex) });
-    if (index === undefined) return;
-    if (index === 3) {
-      const defaultUrl = 'https://api.openai.com/v1';
-      const raw = (await ask(t(`Base URL（回车使用 ${defaultUrl}，Esc 返回）`, `Base URL (Enter for ${defaultUrl}, Esc Back)`))).trim();
+    const official = t('DeepSeek 官方', 'DeepSeek official');
+    const label = (protocol: Protocol) => protocol === 'openai' ? 'OpenAI-compatible' : 'Anthropic';
+    const host = (protocol: Protocol, baseUrl?: string) => {
+      try { return safeEndpoint(baseUrl, defaultUrls[protocol]).host; } catch { return t('端点无效', 'Invalid endpoint'); }
+    };
+    const tierCount = (profile: SavedCustomProfile) =>
+      1 + Number(!!(profile.fastModel || profile.fastEffort)) + Number(!!(profile.deepModel || profile.deepEffort));
+    const summary = (profile: SavedCustomProfile) => {
+      const count = tierCount(profile);
+      return (profile.model ?? customModels[profile.provider]) + (count > 1 ? t(` · ${count}档`, ` · ${count} tiers`) : '');
+    };
+    const manual = async () => {
+      const name = (await ask(t('Model（必填，Esc 返回）', 'Model (required, Esc Back)'))).trim();
+      if (name === '\x1b') return;
+      if (validInput(name)) return name;
+      warn(t('请输入有效的模型名称。', 'Enter a valid model name.'));
+    };
+    const endpoint = async (protocol: Protocol, current?: Settings) => {
+      const url = current?.baseUrl ?? defaultUrls[protocol];
+      const raw = (await ask(fit(t(`Base URL（回车使用 ${url}，Esc 返回）`, `Base URL (Enter for ${url}, Esc Back)`)))).trim();
       if (raw === '\x1b') return;
-      const baseUrl = raw || defaultUrl;
-      let endpoint: URL;
-      try { endpoint = safeEndpoint(baseUrl); } catch { return warn(t('Base URL 无效，请检查端点地址。', 'Invalid base URL. Check the endpoint.')); }
-      const model = (await ask(t('Model（必填，Esc 返回）', 'Model (required, Esc Back)'))).trim();
-      if (model === '\x1b') return;
-      if (!validInput(model)) return warn(t('请输入有效的模型名称。', 'Enter a valid model name.'));
-      const local = isLoopbackEndpoint(endpoint);
-      const apiKey = (await ask(local ? t('API Key（输入隐藏，回车留空，Esc 返回）', 'API key (hidden, Enter to leave blank, Esc Back)')
-        : t('API Key（输入隐藏，必填，Esc 返回）', 'API key (hidden, required, Esc Back)'), true)).trim();
-      if (apiKey === '\x1b') return;
+      const baseUrl = raw || url;
+      let local: boolean;
+      try { local = isLoopbackEndpoint(safeEndpoint(baseUrl)); }
+      catch { return warn(t('Base URL 无效，请检查端点地址。', 'Invalid base URL. Check the endpoint.')); }
+      const hint = current?.apiKey ? t('回车保留', 'Enter to keep') : local ? t('回车留空', 'Enter to leave blank') : t('必填', 'required');
+      const key = (await ask(t(`API Key（输入隐藏，${hint}，Esc 返回）`, `API key (hidden, ${hint}, Esc Back)`), true)).trim();
+      if (key === '\x1b') return;
+      const apiKey = key || current?.apiKey || '';
       if ((apiKey || !local) && !validInput(apiKey)) return warn(t('请输入有效的 API Key。', 'Enter a valid API key.'));
-      update({ KWCR_PROVIDER: 'openai', KWCR_BASE_URL: baseUrl, KWCR_MODEL: model, KWCR_API_KEY: apiKey || undefined },
-        { provider: 'openai', baseUrl, model, apiKey });
-      balance = await options.loadBalance?.(config);
-      notify(t('✓ OpenAI-compatible 配置已保存', '✓ OpenAI-compatible settings saved'));
-      return;
+      return { provider: protocol, baseUrl, apiKey };
+    };
+    const cache = new Map<string, ModelListResult>();
+    const load = async (cfg: Settings, refresh = false) => {
+      if (!options.loadModels) return;
+      const key = JSON.stringify([cfg.provider, cfg.baseUrl, cfg.apiKey]);
+      if (refresh || !cache.has(key)) {
+        const { provider, baseUrl, apiKey } = cfg;
+        try { cache.set(key, await options.loadModels({ provider, baseUrl, apiKey, lang: config.lang })); }
+        catch { cache.set(key, { ok: false, reason: 'network' }); }
+        signal?.throwIfAborted();
+      }
+      return cache.get(key);
+    };
+    type Role = 'standard' | 'fast' | 'deep';
+    const pickCustomModel = async (cfg: Settings, role: Role, setup = false): Promise<string | undefined> => {
+      const { fast, deep } = cfg.routing ?? {};
+      const roles = { standard: cfg.model, fast: fast && (fast.model ?? cfg.model), deep: deep && (deep.model ?? cfg.model) };
+      const disable = role !== 'standard' && !!cfg.routing?.[role];
+      const title = t('选择模型', 'Select model') + ' · ' + role;
+      let result = await load(cfg);
+      if (setup && (!result?.ok || !result.models.length)) return manual();
+      for (;;) {
+        const hint = !result || result.ok ? '' : {
+          auth: t('认证失败，请检查密钥', 'Authentication failed. Check API key.'),
+          unsupported: t('端点不支持 /v1/models', 'Endpoint lacks /v1/models'),
+          invalid: t('模型列表无效', 'Invalid model list'),
+          network: t('无法获取模型列表', 'Cannot fetch models'),
+        }[result.reason];
+        const local = Object.values(roles).filter((name): name is string => !!name);
+        const all = [...new Set([...(result?.ok ? result.models : []), ...local])];
+        let query = '', cursor = 0, count = 0, page = 1;
+        const choices: { name: string; note?: string; value?: string; refresh?: boolean }[] = [];
+        const filter = () => {
+          const match = query.toLowerCase();
+          choices.length = 0;
+          if (!query && disable) choices.push({ name: t('关闭此档（跟随主模型）', 'Disable tier (use primary)'), value: '' });
+          count = 0;
+          for (const name of all) {
+            if (!name.toLowerCase().includes(match)) continue;
+            count++;
+            const labels = (Object.keys(roles) as Role[]).filter(r => roles[r] === name);
+            const current = labels.includes(role) ? t('✓ 当前 ', '✓ Current ') : '';
+            choices.push({ name, note: current + labels.join(' · '), value: name });
+          }
+          if (!count && validInput(query)) choices.push({ name: t(`使用 "${query}"`, `Use "${query}"`), value: query });
+          choices.push({ name: t('手动输入模型名…', 'Enter model name manually…') });
+          if (options.loadModels) choices.push({ name: t('↻ 刷新模型列表', '↻ Refresh model list'), refresh: true });
+          cursor = !query && roles[role] ? Math.max(0, choices.findIndex(item => item.value === roles[role])) : 0;
+        };
+        filter();
+        const names = choices.map(item => item.name);
+        const index = !options.pick ? await pick(names, title, { hint, initial: cursor, meta: () => choices.map(item => item.note ?? '') })
+          : await options.pick(names, title, {
+            initial: cursor,
+            input(token) {
+              if (token === '\x1b') {
+                if (!query) return 'exit';
+                query = '';
+              } else if (token === '\x7f' || token === '\b') query = Array.from(query).slice(0, -1).join('');
+              else if (!/\p{Control}/u.test(token)) query += token;
+              else return;
+              filter();
+              return 'draw';
+            },
+            action(key) {
+              const last = choices.length - 1;
+              if (key === 'enter') return cursor;
+              if (key === 'cancel') return 'exit';
+              if (key === 'home') cursor = 0;
+              if (key === 'end') cursor = last;
+              if (key === 'pageDown') cursor = Math.min(last, cursor + page);
+              if (key === 'pageUp') cursor = Math.max(0, cursor - page);
+              if (key === 'up') cursor = cursor ? cursor - 1 : last;
+              if (key === 'down') cursor = cursor === last ? 0 : cursor + 1;
+              return 'draw';
+            },
+            render(_index, _moved, _window, size) {
+              const height = size?.rows ?? rows;
+              const { w, p, finish, apart } = canvas(size?.columns ?? columns, height, color, 'reader');
+              const total = `(${count}/${all.length})`;
+              const lines = [p.brand('◈ ') + p.bold(title), apart(clipCols(t('筛选: ', 'Filter: ') + fit(query), w - total.length - 1), total)];
+              if (hint) lines.push(p.warn(hint));
+              if (status) lines.push(paintStatus(fit(status)));
+              page = Math.max(1, height - lines.length - 2);
+              const start = Math.max(0, Math.min(cursor - Math.floor(page / 2), choices.length - page));
+              choices.slice(start, start + page).forEach(({ name, note }, i) => {
+                lines.push(row(name, note, start + i === cursor, w));
+              });
+              const controls = t('输入筛选  ↑↓ 移动  Enter 确认  Esc 返回', 'Type to filter  ↑↓ Move  Enter Select  Esc Back');
+              lines.push(p.muted(displayWidth(controls) <= w ? controls : '↑↓ Enter Esc'));
+              return finish(lines);
+            },
+          });
+        status = undefined;
+        if (index === undefined) return;
+        const choice = choices[index];
+        if (choice.value !== undefined) return choice.value;
+        if (choice.refresh) result = await load(cfg, true);
+        else {
+          const model = await manual();
+          if (model) return model;
+        }
+      }
+    };
+    const activate = (profile: SavedCustomProfile, restore: boolean) => {
+      const { provider, baseUrl, model, apiKey, thinking, effort, fastModel, fastEffort, deepModel, deepEffort } = profile;
+      if (isDeepSeek(config)) deepSeekDefaults = config;
+      const values = {
+        KWCR_PROVIDER: provider, KWCR_BASE_URL: baseUrl, KWCR_MODEL: model, KWCR_API_KEY: apiKey || undefined,
+        KWCR_FAST_MODEL: fastModel, KWCR_FAST_EFFORT: fastEffort, KWCR_DEEP_MODEL: deepModel, KWCR_DEEP_EFFORT: deepEffort,
+        KWCR_CUSTOM_PROFILE: undefined, KWCR_CUSTOM_API_KEY: undefined,
+        ...(restore && { KWCR_THINKING: thinking === undefined ? undefined : thinking ? 'enabled' : 'disabled', KWCR_REASONING_EFFORT: effort }),
+      };
+      const next = settingsFromValues(values);
+      update(values, { ...next, lang: config.lang, routing: next.routing, savedCustom: undefined });
+      balance = undefined;
+      const name = label(provider);
+      notify(restore ? t(`✓ 已切回 ${name} · ${config.model}`, `✓ Switched back to ${name} · ${config.model}`)
+        : t(`✓ ${name} 配置已保存`, `✓ ${name} settings saved`));
+    };
+    const manage = async (protocol: Protocol, title: string) => {
+      const disabled = t('未启用（跟随主模型）', 'Off · uses primary');
+      const roles = ['standard', 'fast', 'deep'] as const;
+      const off = t('已关闭', 'disabled');
+      while (!signal?.aborted && config.provider === protocol) {
+        const { fast, deep } = config.routing ?? {};
+        const model = config.model ?? customModels[protocol];
+        const count = 1 + Number(!!fast) + Number(!!deep);
+        const items = [t('主模型（standard）', 'Primary model (standard)'), t('轻审模型（fast · 筛查/低风险）', 'Fast tier (screening / low-risk)'),
+          t('深审模型（deep · 高风险/P0）', 'Deep tier (high-risk / P0)'), t('端点与密钥', 'Endpoint & API key')];
+        if (count > 1) items.push(t('恢复单模型模式（清空分档）', 'Reset to single model (clear tiers)'));
+        const index = await pick(items, title, { meta: () => [model,
+          fast ? `${fast.model ?? model} · ${fast.thinking === false ? 'off' : fast.effort ?? 'low'}` : disabled,
+          deep ? `${deep.model ?? model} · ${deep.effort ?? 'high'}` : disabled,
+          host(protocol, config.baseUrl) + ' · ' + keySummary(), t(`当前 ${count} 档路由`, `${count} tiers active`)] });
+        status = undefined;
+        if (index === undefined) return;
+        if (index === 3) {
+          const next = await endpoint(protocol, config);
+          if (!next) continue;
+          update({ KWCR_BASE_URL: next.baseUrl, ...(next.apiKey !== config.apiKey && { KWCR_API_KEY: next.apiKey }) }, next);
+          cache.clear();
+          notify(t('✓ 端点与密钥已更新', '✓ Endpoint and API key updated'));
+        } else if (index === 4) {
+          update(clearTiers, { routing: undefined });
+          notify(t('✓ 已恢复单模型模式', '✓ Single model restored'));
+        } else {
+          const role = roles[index];
+          const chosen = await pickCustomModel(config, role);
+          if (chosen === undefined) continue;
+          if (role === 'standard') {
+            update({ KWCR_MODEL: chosen }, { model: chosen });
+            notify(t('✓ 主模型已更新 · ', '✓ Primary model updated · ') + chosen);
+            continue;
+          }
+          const efforts: Preset[] = role === 'fast' ? ['off', 'low', 'medium', 'high', 'max'] : ['high', 'max', 'medium', 'low'];
+          let effort: Preset | undefined;
+          if (chosen) {
+            const choice = await pick(efforts, role + t(' · 思考深度', ' · Thinking effort'), { meta: () => [t('推荐', 'Recommended')] });
+            if (choice === undefined) continue;
+            effort = efforts[choice];
+          }
+          const prefix = 'KWCR_' + role.toUpperCase();
+          const routing = { ...config.routing, [role]: chosen ? {
+            model: chosen, thinking: effort !== 'off', effort: effort === 'off' ? undefined : effort,
+          } : undefined };
+          update({ [prefix + '_MODEL']: chosen || undefined, [prefix + '_EFFORT']: effort },
+            { routing: routing.fast || routing.deep ? routing : undefined });
+          notify(`✓ ${role} · ${chosen || off}`);
+        }
+      }
+    };
+    const customNote = (protocol: Protocol) => {
+      const active = activeProfile(config), saved = config.savedCustom;
+      if (active?.provider === protocol) return '✓ ' + summary(active);
+      if (saved?.provider === protocol) return t('已保存 · ', 'Saved · ') + (saved.model ?? customModels[protocol]);
+      return protocol === 'anthropic' ? 'Anthropic Messages API' : 'OpenAI / Ollama / OpenRouter';
+    };
+    while (!signal?.aborted) {
+      const index = await pick([official, t('自定义接入（Anthropic）', 'Custom · Anthropic'),
+        t('自定义接入（OpenAI-compatible）', 'Custom · OpenAI-compatible')], menu()[5], {
+        initial: isDeepSeek(config) ? 0 : config.provider === 'anthropic' ? 1 : 2,
+        meta: () => [isDeepSeek(config) ? '✓ ' + (config.model ?? models[0]) : models.join(' / '), customNote('anthropic'), customNote('openai')],
+      });
+      status = undefined;
+      if (index === undefined) return;
+      if (index === 0) {
+        while (!signal?.aborted) {
+          const current = models.indexOf(config.model ?? models[0]);
+          const choice = await pick([...models, t('其他 DeepSeek 模型名…', 'Other DeepSeek model…')], official, {
+            meta: () => marked([t('推荐 · 快速经济', 'Recommended · Fast, low cost'), t('旗舰深度推理', 'Advanced reasoning'), ''],
+              isDeepSeek(config) ? current < 0 ? 2 : current : -1),
+          });
+          status = undefined;
+          if (choice === undefined) break;
+          const model = models[choice] ?? await manual();
+          if (!model) continue;
+          saveModel(model);
+          balance = await options.loadBalance?.(config);
+          return;
+        }
+        continue;
+      }
+      const protocol = index === 1 ? 'anthropic' : 'openai';
+      const title = t('自定义接入 · ', 'Custom · ') + label(protocol);
+      if (config.provider === protocol) {
+        await manage(protocol, title);
+        continue;
+      }
+      const saved = config.savedCustom;
+      if (saved?.provider === protocol) {
+        const choice = await pick([t('启用已保存配置', 'Activate saved config'), t('重新配置端点与密钥…', 'Reconfigure endpoint & key…')],
+          title, { meta: () => [summary(saved), host(protocol, saved.baseUrl)] });
+        if (choice === undefined) continue;
+        if (choice === 0) return activate(saved, true);
+      }
+      const next = await endpoint(protocol);
+      if (!next) continue;
+      const model = await pickCustomModel(next, 'standard', true);
+      if (model) return activate({ ...next, model }, false);
     }
-    const model = index === 2 ? (await ask(t('输入模型名称（Esc 返回）', 'Model name (Esc Back)'))).trim() : models[index];
-    if (model === '\x1b' || !validInput(model)) return;
-    saveModel(model);
-    balance = await options.loadBalance?.(config);
   };
   const selectThinking = async () => {
     const choices: [Preset, string, string][] = [
@@ -343,8 +593,8 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       t('含暂存区', 'Includes staged') + ' · ' + files(repo?.totalCount ?? repo?.workingCount), files(repo?.stagedCount),
       last ? commitLabel(last) : t('无提交', 'No commits'),
       n ? t(`${n} 个其他分支 / 提交`, n + (n === 1 ? ' other branch / commits' : ' other branches / commits')) : t('提交 / 手动输入', 'Commits / manual entry'),
-      config.model ?? models[0], formatThinking(config, config.lang), repo?.isGit ? repo.name : t('未指定', 'Not set'),
-      !config.apiKey.trim() && allowsKeyless(config) ? t('本地免密钥', 'Local keyless') : maskKey(config.apiKey, config.lang), t('中文','English')];
+      formatModelBadge(config, config.lang), formatThinking(config, config.lang), repo?.isGit ? repo.name : t('未指定', 'Not set'),
+      keySummary(), t('中文','English')];
   };
   const adjustable = (i: number) => i === 0 && bases().length > 1 || i === 5 && isDeepSeek(config) || i === 6 || i === 9;
   const cycle = (i: number, dir: 1 | -1) => {
@@ -427,7 +677,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       const { accountFull, tone } = account(config, balance, w);
       const funds = p[tone](fit(accountFull));
       const message = status ? paintStatus(fit(status)) : '';
-      if (previewing && preview) return previewFrame(preview, config.apiKey, config.lang ?? 'zh', c, height);
+      if (previewing && preview) return previewFrame(preview, configSecrets(config), config.lang ?? 'zh', c, height);
       if (panel === 'home') return dashboard(c, height, {
         nav, repo, scope, base: bases()[baseIndex], target: plan(), config, preview, funds, message, color, animation,
         hasLast: canView(), loading: previewing,
@@ -447,7 +697,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     },
   };
   if (!config.apiKey.trim() && !allowsKeyless(config)) await keyPrompt(true);
-  while (!quit && !signal?.aborted) {
+  while (!signal?.aborted) {
     const choice = options.pick ? await options.pick(menu(), t('本次审查','Review'), frame) : await pick(menu(), t('代码审查', 'Code Review'), { main: true, meta });
     if (choice === undefined || signal?.aborted) return;
     status = undefined;
@@ -507,6 +757,13 @@ export async function interactive(
     clearBoot();
     const args = await selectAction(initialConfig, (text, secret) => prompt.ask(wrapCols(displayText(text, ''),Math.max(2,liveCols()-1),true).join('\n'),secret), saveConfig, {
       ...session, started, repo, balance, signal: inputSignal, reload: loadConfig, columns: liveCols(), rows: liveRows(), color,
+      loadModels: config => {
+        if (raw) {
+          const { center, finish } = canvas(liveCols(), liveRows(), color);
+          screen.draw(finish([center(config.lang === 'en' ? 'Loading models…' : '正在读取模型列表…')]));
+        }
+        return fetchModels(config, inputSignal);
+      },
       loadBalance: config => fetchBalance(config, inputSignal),
       onReview: text => { label = text; },
       write: text => stdout.write(text),

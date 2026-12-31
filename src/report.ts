@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from 'node:util';
-import { displayText, redactPayload, sanitizeOutput } from './security/guard.js';
+import { displayText, hash, redactPayload, sanitizeOutput, toSecrets, type SecretInput } from './security/guard.js';
 import { hasCoverageGap, type CodeAnchor, type CoverageStatus, type Language, type ReviewResult, type Usage } from './types.js';
 import { createScreen, pickRaw, type Frame } from './terminal.js';
 import type { FileDiff } from './types.js';
@@ -85,8 +85,8 @@ const messages = new Map([
   ['Generated marker newly added to existing file; reviewed anyway.', '已有文件新增了生成代码标记，仍已纳入审查。'],
   ['Root commit compared with the empty tree.', '根提交已与空树进行对比。'],
 ]);
-export function displayReport(result: ReviewResult, key: string, lang: Language): ReviewResult {
-  const clean = redactPayload(result, [key], true);
+export function displayReport(result: ReviewResult, key: SecretInput, lang: Language): ReviewResult {
+  const clean = redactPayload(result, key, true);
   if (lang === 'en') return clean;
   for (const item of clean.findings) {
     item.guardCheck.note = messages.get(item.guardCheck.note) ?? item.guardCheck.note;
@@ -101,7 +101,7 @@ export function displayReport(result: ReviewResult, key: string, lang: Language)
   return clean;
 }
 
-export function formatSavedPath(path: string, key: string, lang: Language, color: boolean, columns: number): string {
+export function formatSavedPath(path: string, key: SecretInput, lang: Language, color: boolean, columns: number): string {
   const text = displayText(translate(lang)('报告已保存', 'Report saved') + ' ' + path, key);
   return color ? palette(true).muted(wrapCols(text, Math.max(1, columns - 1)).join('\n')) : text;
 }
@@ -146,17 +146,17 @@ function anchor(location: CodeAnchor, lang: Language): string {
   return lang === 'en' ? `${span} (${side})` : `${span}（${side}）`;
 }
 
-export function serializeReportJson(result: ReviewResult, key = ''): string {
-  const clean = redactPayload(result, [key], true);
+export function serializeReportJson(result: ReviewResult, key: SecretInput = ''): string {
+  const clean = redactPayload(result, key, true);
   return JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...clean }, null, 2);
 }
 
-export function formatReport(result: ReviewResult, elapsedMs: number, json: boolean, key = '', color = false, columns = 80, lang: Language = 'zh'): string {
+export function formatReport(result: ReviewResult, elapsedMs: number, json: boolean, key: SecretInput = '', color = false, columns = 80, lang: Language = 'zh'): string {
   if (json) return serializeReportJson(result, key);
   const t = translate(lang);
   const coverageNames = lang === 'en' ? englishCoverage : coverageLabels;
   const attributionNames = lang === 'en' ? englishAttribution : attribution;
-  const clean = redactPayload(result, [key], true);
+  const clean = redactPayload(result, key, true);
   const { status, exitCode, findings, coverage, limitations, summary, usage } = displayReport(clean, key, lang);
   const verified = findings.filter(item => item.status === 'verified');
   const details = verified.filter(item => item.severity !== 'P2');
@@ -234,13 +234,13 @@ export function formatReport(result: ReviewResult, elapsedMs: number, json: bool
 
 export function formatArchiveMarkdown(result: ReviewResult, metadata: {
   repo: string; mode: string; target: string; model: string; verdict: string; now: Date; elapsedMs: number;
-}, key: string, lang: Language = 'zh'): string {
+}, key: SecretInput, lang: Language = 'zh'): string {
   const t = translate(lang);
   const coverageNames = lang === 'en' ? englishCoverage : coverageLabels;
   const attributionNames = lang === 'en' ? englishAttribution : attribution;
   const { status, exitCode, findings, coverage, limitations, summary, usage, reReview } = displayReport(result, key, lang);
   const { now, ...details } = metadata;
-  const { repo, mode, target, model, verdict, elapsedMs } = redactPayload(details, [key], true);
+  const { repo, mode, target, model, verdict, elapsedMs } = redactPayload(details, key, true);
   const md = (text: string) => singleLine(text).replace(/[\\`*_{}\[\]<>|!&#~]/g, '\\$&');
   const cache = usage.promptTokens ? (100 * usage.cacheHitTokens / usage.promptTokens).toFixed(1) + '%' : t('无数据', 'N/A');
   const cost = formatCost(usage, lang);
@@ -283,7 +283,7 @@ export function formatArchiveMarkdown(result: ReviewResult, metadata: {
 export type Preview = {
   files: FileDiff[]; plus?: number; minus?: number; partial?: boolean; error?: boolean;
   index?: number; offset?: number; expanded?: boolean; page?: number; shown?: number;
-  layout?: { width: number; pinned: boolean; rows: { line: number; part: number; text: string }[] };
+  layout?: { redaction: string; width: number; pinned: boolean; rows: { line: number; part: number; text: string }[] };
 };
 export function summarizeDiff(files: FileDiff[]): Preview {
   let plus = 0, minus = 0, partial = false;
@@ -309,13 +309,13 @@ export function browse(view: Preview, key: string | null, dir: number) {
   }
   return true;
 }
-export function previewFrame(view: Preview, secret: string, lang: Language, c: ReturnType<typeof canvas>, height: number) {
+export function previewFrame(view: Preview, secret: SecretInput, lang: Language, c: ReturnType<typeof canvas>, height: number) {
   const { w,p,apart,finish,rule } = c, t = translate(lang), i = view.index ?? 0, file = view.files[i];
   const lines = [apart(p.brand('KWCR') + ' / ' + p.bold(t('变更预览','Preview')), file ? p.accent(`${i+1} / ${view.files.length}`) : ''), rule()];
   if (!file) return finish([...lines, '', view.error ? p.warn(t('无法读取变更，请检查范围','Cannot load changes. Check scope.')) : t('没有变更','No changes'), '', 'Esc ' + t('返回','Back')]);
   const rows = Math.max(1,height - 1), shown = view.shown = Math.min(view.files.length,Math.max(1,Math.floor(rows / 4)));
   const first = Math.max(0, Math.min(i - Math.floor(shown / 2), view.files.length - shown));
-  const clean = (text: string) => redactPayload(sanitizeOutput(text),[secret],true).replace(/\t/g,'    ').replace(/\n/g,' ');
+  const clean = (text: string) => redactPayload(sanitizeOutput(text), secret, true).replace(/\t/g,'    ').replace(/\n/g,' ');
   const stats = (f: FileDiff) => {
     const { plus,minus,partial } = summarizeDiff([f]);
     return partial ? (lang === 'en' ? englishCoverage : coverageLabels)[f.status] : `+${plus}  −${minus}`;
@@ -353,7 +353,8 @@ export function previewFrame(view: Preview, secret: string, lang: Language, c: R
   const digits = Math.max(5, String(Math.max(diff.at(-1)?.head ?? 0,diff.at(-1)?.base ?? 0)).length);
   const gutter = Math.min(digits+4,Math.max(0,w-2)), width = w-gutter;
   const old = view.layout?.rows[view.offset ?? 0];
-  if (!view.layout || view.layout.width !== w || view.layout.pinned !== pinned) {
+  const redaction = hash(JSON.stringify(toSecrets(secret)));
+  if (!view.layout || view.layout.redaction !== redaction || view.layout.width !== w || view.layout.pinned !== pinned) {
     const data: NonNullable<Preview['layout']>['rows'] = [];
     if (!pinned) title.forEach((v,part) => data.push({line:-1,part,text:p.accent(v)}));
     for (const [line,row] of diff.entries()) {
@@ -367,7 +368,7 @@ export function previewFrame(view: Preview, secret: string, lang: Language, c: R
         part += body.length;
       }
     }
-    view.layout = { width:w,pinned,rows:data };
+    view.layout = { redaction, width: w, pinned, rows: data };
     const anchor = old?.line ?? (pinned ? Math.max(0,diff.findIndex(row => row.kind !== '=') - 1) : -1);
     view.offset = Math.max(0,data.findLastIndex(row => row.line === anchor && row.part <= (old?.part ?? 0)));
   }

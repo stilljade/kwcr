@@ -34,6 +34,7 @@ export function menuKey(key: KeyAction, main: boolean): KeyAction {
 export type Size = { columns: number; rows: number };
 export type Frame = {
   render: (index: number, moved: boolean, window?: { start: number; end: number }, size?: Size) => string[];
+  input?: (token: string, index: number) => number | 'exit' | 'draw' | void;
   action?: (key: KeyAction, index: number) => number | 'exit' | 'draw' | void;
   mount?: (draw: () => void) => () => void;
   initial?: number;
@@ -121,6 +122,11 @@ export async function pickRaw(items: string[], options: PickOptions, fit = ident
         try {
           for (const token of input.toString().match(/\x1b(?:\[[0-?]*[ -/]*[@-~]|O[A-Z])|[^]/gu) ?? []) {
             if (token === '\x03') { options.interrupt?.(); return resolve(undefined); }
+            if (frame?.input) {
+              const command = frame.input(token, index);
+              if (command === 'draw') { draw(); continue; }
+              if (command !== undefined) return resolve(command === 'exit' ? undefined : command);
+            }
             const key = decode(token);
             if (!frame && fallback.move(key)) { draw(); continue; }
             if (!frame) fallback.reset();

@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { randomBytes } from 'node:crypto';
 import {
   constants, closeSync, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync,
@@ -7,7 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { Effort, Language, ModelClient, ModelRouting } from './types.js';
 import { deepseek, isLoopbackEndpoint, priceSchema, safeEndpoint, type ClientConfig, type ProviderName } from './llm/deepseek.js';
-import { anthropicClient, openaiClient } from './llm/providers.js';
+import { anthropicClient, customModels, openaiClient, validInput } from './llm/providers.js';
 
 const isWin = process.platform === 'win32';
 const noFollow = isWin ? 0 : (constants.O_NOFOLLOW ?? 0);
@@ -17,7 +18,7 @@ const configKeys = [
   'DEEPSEEK_REASONING_EFFORT', 'DEEPSEEK_PRICES',
   'KWCR_PROVIDER', 'KWCR_API_KEY', 'KWCR_MODEL', 'KWCR_BASE_URL', 'KWCR_THINKING', 'KWCR_REASONING_EFFORT',
   'KWCR_FAST_MODEL', 'KWCR_FAST_EFFORT', 'KWCR_DEEP_MODEL', 'KWCR_DEEP_EFFORT',
-  'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'KWCR_LANG',
+  'KWCR_CUSTOM_PROFILE', 'KWCR_CUSTOM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'KWCR_LANG',
 ] as const;
 type ConfigKey = typeof configKeys[number];
 type Entries = Partial<Record<ConfigKey, string>>;
@@ -87,10 +88,30 @@ export function allowsKeyless(config: Pick<ClientConfig, 'provider' | 'baseUrl'>
   try { return isLoopbackEndpoint(safeEndpoint(config.baseUrl)); } catch { return false; }
 }
 
-function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint: boolean, locale = get('KWCR_LANG')): ClientConfig & { lang: Language; routing?: ModelRouting } {
+const effortSchema = z.enum(['low', 'medium', 'high', 'max']);
+const modelName = z.string().refine(validInput);
+const customProfile = z.strictObject({
+  provider: z.enum(['openai', 'anthropic']), baseUrl: z.string().min(1).optional(), model: modelName.optional(),
+  thinking: z.boolean().optional(), effort: effortSchema.optional(),
+  fastModel: modelName.optional(), fastEffort: effortSchema.or(z.literal('off')).optional(),
+  deepModel: modelName.optional(), deepEffort: effortSchema.optional(),
+});
+export type SavedCustomProfile = z.infer<typeof customProfile> & { apiKey?: string };
+
+function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint: boolean, locale = get('KWCR_LANG')): ClientConfig & { lang: Language; routing?: ModelRouting; savedCustom?: SavedCustomProfile } {
   const lang = get('KWCR_LANG') ?? 'zh';
   const invalid = (key: ConfigKey) => new Error(locale === 'en' ? `Invalid ${key}.` : `${key} 无效。`);
   if (lang !== 'zh' && lang !== 'en') throw invalid('KWCR_LANG');
+  const profile = get('KWCR_CUSTOM_PROFILE');
+  let savedCustom: SavedCustomProfile | undefined;
+  if (profile !== undefined) {
+    try {
+      savedCustom = customProfile.parse(JSON.parse(profile));
+      if (validateEndpoint && savedCustom.baseUrl) safeEndpoint(savedCustom.baseUrl);
+      const key = get('KWCR_CUSTOM_API_KEY');
+      if (key) savedCustom.apiKey = key;
+    } catch { throw invalid('KWCR_CUSTOM_PROFILE'); }
+  }
   const rawProvider = get('KWCR_PROVIDER');
   if (rawProvider !== undefined && rawProvider !== 'deepseek' && rawProvider !== 'openai' && rawProvider !== 'anthropic') {
     throw invalid('KWCR_PROVIDER');
@@ -117,8 +138,7 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
   } catch {
     throw invalid('DEEPSEEK_PRICES');
   }
-  const model = get('KWCR_MODEL') ?? (provider === 'deepseek' ? get('DEEPSEEK_MODEL')
-    : provider === 'openai' ? 'gpt-5' : 'claude-sonnet-4-5');
+  const model = get('KWCR_MODEL') ?? (provider === 'deepseek' ? get('DEEPSEEK_MODEL') : customModels[provider]);
   const routing: ModelRouting = {};
   if (fastModel || fastEffort) {
     routing.fast = { ...(fastModel && { model: fastModel }),
@@ -137,10 +157,15 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
     catch { if (validateEndpoint) throw new Error(messages(locale).endpoint); }
   }
   return {
+    ...(savedCustom && { savedCustom }),
     ...(routing.standard && { routing }),
     ...(rawProvider ? { provider } : {}),
     lang, apiKey: get('KWCR_API_KEY') ?? (official ? get(vendorKeys[provider]) : undefined) ?? '', model, baseUrl, thinking: thinking !== 'disabled', effort, prices,
   };
+}
+
+export function settingsFromValues(values: Entries, locale?: string) {
+  return settings(key => values[key], true, locale);
 }
 
 function readDefaults(m: Messages) {
@@ -191,8 +216,27 @@ function writeConfig(updates: Readonly<Record<string, string | undefined>>, file
   const existing = readConfig(target, m);
   const values = { ...(existing ?? (target === configPath() ? readConfig(legacyPath(), m) : undefined)) };
   if (updates.DEEPSEEK_MODEL && Object.hasOwn(updates, 'KWCR_PROVIDER') && updates.KWCR_PROVIDER === undefined
-      && values.KWCR_PROVIDER && values.KWCR_PROVIDER !== 'deepseek') {
-    for (const key of ['KWCR_THINKING', 'KWCR_REASONING_EFFORT', 'KWCR_FAST_MODEL', 'KWCR_FAST_EFFORT', 'KWCR_DEEP_MODEL', 'KWCR_DEEP_EFFORT'] as const) {
+      && (values.KWCR_PROVIDER === 'openai' || values.KWCR_PROVIDER === 'anthropic')) {
+    if (!Object.hasOwn(updates, 'KWCR_CUSTOM_PROFILE')) {
+      let baseUrl = values.KWCR_BASE_URL || undefined;
+      try { if (baseUrl) safeEndpoint(baseUrl); } catch { baseUrl = undefined; }
+      const thinking = values.KWCR_THINKING;
+      const fields = customProfile.shape;
+      values.KWCR_CUSTOM_PROFILE = JSON.stringify({
+        provider: values.KWCR_PROVIDER, baseUrl, model: fields.model.safeParse(values.KWCR_MODEL).data,
+        thinking: thinking === 'enabled' ? true : thinking === 'disabled' ? false : undefined,
+        effort: fields.effort.safeParse(values.KWCR_REASONING_EFFORT).data,
+        fastModel: fields.fastModel.safeParse(values.KWCR_FAST_MODEL).data,
+        fastEffort: fields.fastEffort.safeParse(values.KWCR_FAST_EFFORT).data,
+        deepModel: fields.deepModel.safeParse(values.KWCR_DEEP_MODEL).data,
+        deepEffort: fields.deepEffort.safeParse(values.KWCR_DEEP_EFFORT).data,
+      });
+    }
+    if (!Object.hasOwn(updates, 'KWCR_CUSTOM_API_KEY')) {
+      if (values.KWCR_API_KEY) values.KWCR_CUSTOM_API_KEY = values.KWCR_API_KEY;
+      else delete values.KWCR_CUSTOM_API_KEY;
+    }
+    for (const key of ['KWCR_BASE_URL', 'KWCR_API_KEY', 'KWCR_MODEL', 'KWCR_THINKING', 'KWCR_REASONING_EFFORT', 'KWCR_FAST_MODEL', 'KWCR_FAST_EFFORT', 'KWCR_DEEP_MODEL', 'KWCR_DEEP_EFFORT'] as const) {
       delete values[key];
     }
   }
@@ -207,7 +251,7 @@ function writeConfig(updates: Readonly<Record<string, string | undefined>>, file
     if (key.endsWith('_API_KEY') && (!raw || /\s/.test(raw))) throw new Error(m.key);
     values[key] = raw;
   }
-  settings(key => values[key], true, updates.KWCR_LANG ?? process.env.KWCR_LANG?.trim());
+  settingsFromValues(values, updates.KWCR_LANG ?? process.env.KWCR_LANG?.trim());
   const content = configKeys.filter(key => values[key] !== undefined).map(key => `${key}=${values[key]}`).join('\n') + '\n';
   if (Buffer.byteLength(content) > 65_536) throw new Error(m.size);
 

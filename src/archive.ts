@@ -3,14 +3,14 @@ import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, readd
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { formatArchiveMarkdown, serializeReportJson } from './report.js';
-import { displayText, hash } from './security/guard.js';
+import { displayText, hash, type SecretInput } from './security/guard.js';
 import { ineligible, loadPreviousReport } from './policy.js';
 import type { Language, ReviewMeta, ReviewResult } from './types.js';
 
 type ReportRoot = { root: string; explicit: boolean };
 type ArchiveOptions = ReportRoot & {
   repoRoot: string; targetLabel: string; mode: 'working' | 'staged' | 'commit' | 'range';
-  model: string; result: ReviewResult; elapsedMs: number; apiKey: string;
+  model: string; result: ReviewResult; elapsedMs: number; apiKey: SecretInput;
   protectedDirs: readonly string[]; now?: Date; maxRuns?: number; lang?: Language;
 };
 const outsideError = 'Report output path must be outside the reviewed worktree and Git directories';
@@ -120,7 +120,7 @@ function archiveError(error: unknown): Error {
 
 const archiveName = (repo: string, name: string) => slug(name, 32, 'repo') + '-' + hash(repo).slice(0, 6);
 export async function findPreviousReport(root: string, repoRoot: string, protectedDirs: readonly string[],
-  matcher: Pick<ReviewMeta, 'repoHash' | 'baseSha' | 'headSha' | 'policyHash'>, apiKey = '',
+  matcher: Pick<ReviewMeta, 'repoHash' | 'baseSha' | 'headSha' | 'policyHash'>, apiKey: SecretInput = '',
   isEligibleHead?: (headSha: string) => Promise<boolean>): Promise<string | undefined> {
   try {
     const repo = realpathSync.native(repoRoot), dirs = [...protectedDirs, repo].map(dir => realpathSync.native(dir));

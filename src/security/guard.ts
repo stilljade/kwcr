@@ -90,8 +90,15 @@ export function redactText(text: string): string {
   return text;
 }
 
-export function redactPayload<T>(value: T, known: readonly string[] = [], clean = false): T {
-  const literals = known.filter(s => s.length >= 8).map(s => [s, `[REDACTED_SECRET:${hash(s).slice(0, 8)}]`] as const);
+export type SecretInput = string | readonly string[];
+export const toSecrets = (input: SecretInput) => typeof input === 'string' ? [input] : input;
+export function configSecrets({ apiKey, savedCustom }: { apiKey: string; savedCustom?: { apiKey?: string } }) {
+  return savedCustom?.apiKey ? [apiKey, savedCustom.apiKey] : [apiKey];
+}
+
+export function redactPayload<T>(value: T, known: SecretInput = [], clean = false): T {
+  const literals = toSecrets(known).filter(s => s.length >= 8).sort((a, b) => b.length - a.length)
+    .map(s => [s, `[REDACTED_SECRET:${hash(s).slice(0, 8)}]`] as const);
   const redact = (text: string) => {
     for (const [secret, replacement] of literals) text = text.replaceAll(secret, replacement);
     return redactText(clean ? sanitizeOutput(redactText(text)) : text);
@@ -106,4 +113,4 @@ export function redactPayload<T>(value: T, known: readonly string[] = [], clean 
   return visit(value) as T;
 }
 
-export const displayText = (text: string, key: string) => redactPayload(sanitizeOutput(text), [key], true).replace(/\s+/g, ' ').trim();
+export const displayText = (text: string, key: SecretInput) => redactPayload(sanitizeOutput(text), key, true).replace(/\s+/g, ' ').trim();

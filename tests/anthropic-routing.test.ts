@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import { checkpointModel, loadConfig, saveConfig } from '../src/config.js';
 import { cycleThinking, selectAction } from '../src/interactive.js';
 import { deepseek, emptyUsage } from '../src/llm/deepseek.js';
 import { ModelError } from '../src/llm/errors.js';
-import { anthropicClient, openaiClient } from '../src/llm/providers.js';
+import { anthropicClient, fetchModels, openaiClient } from '../src/llm/providers.js';
 import { review } from '../src/review/loop.js';
 import { routeForLightShard, routeForTriage, selectReviewRoute } from '../src/review/routing.js';
 import type { CanonicalMessage, FileDiff, ModelClient, ModelOverride, ModelRouting, PriorFinding, SourceView, ToolDefinition } from '../src/types.js';
@@ -215,7 +215,7 @@ test('OpenAI and Anthropic menus persist medium immediately and cycle through al
     assert.equal(cycleThinking({ provider, effort: 'low' }, 1), 'medium');
     assert.equal(cycleThinking(reload(), 1), 'high');
     saveConfig({ KWCR_FAST_MODEL: routing.fast.model, KWCR_DEEP_MODEL: routing.deep.model, DEEPSEEK_REASONING_EFFORT: 'low' }, path);
-    const back = ['6', '1', 'q'];
+    const back = ['6', '1', '1', 'q'];
     await selectAction(reload(), async () => { assert(back.length); return back.shift()!; }, changes => saveConfig(changes, path), { reload });
     assert.equal(reload().provider, undefined);
     assert.equal(reload().effort, 'low');
@@ -337,4 +337,142 @@ test('a prior P0 escalates only its owning shard while unrelated files stay stan
   assert.equal(result.status, 'COMPLETE', result.limitations.join());
   assert.equal(overrides.filter(o => o?.model === routing.deep.model).length, 1);
   assert(overrides.length > 1);
+});
+
+test('model discovery normalizes endpoint paths, authenticates per protocol and accepts ordered unique IDs', async () => {
+  const apiKey = randomUUID();
+  for (const [provider, baseUrl, expected] of [
+    ['openai', undefined, 'https://api.openai.com/v1/models'],
+    ['deepseek', undefined, 'https://api.deepseek.com/v1/models'],
+    ['anthropic', undefined, 'https://api.anthropic.com/v1/models'],
+    ['openai', 'https://gateway.example', 'https://gateway.example/v1/models'],
+    ['openai', 'https://gateway.example/v1///', 'https://gateway.example/v1/models'],
+    ['openai', 'https://gateway.example/tools//chat/completions/', 'https://gateway.example/tools/models'],
+    ['anthropic', 'https://gateway.example/messages', 'https://gateway.example/v1/models'],
+    ['anthropic', 'https://gateway.example/v1/models///', 'https://gateway.example/v1/models'],
+  ] as const) {
+    const items = [' gpt-5 ', { id: 'gpt-5' }, { name: 'claude' }, { id: null, name: 'other' },
+      {}, null, false, 1, { id: 1 }, 'a b', 'a\x00b', '"quoted"', "'quoted'", '', apiKey, 'echo-' + apiKey];
+    for (const body of [items, { data: items }, { models: items }]) {
+      const result = await fetchModels({ provider, baseUrl, apiKey, async fetchImpl(url, init) {
+        assert.equal(String(url), expected);
+        assert.equal(init?.redirect, 'error');
+        assert.equal(init?.method, 'GET');
+        assert(init?.signal instanceof AbortSignal);
+        assert.deepEqual(init?.headers, provider === 'anthropic'
+          ? { accept: 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+          : { accept: 'application/json', authorization: 'Bearer ' + apiKey });
+        return Response.json(body);
+      } });
+      assert.deepEqual(result, { ok: true, models: ['gpt-5', 'claude', 'other'] });
+    }
+  }
+  for (const provider of ['anthropic', 'openai'] as const) {
+    const result = await fetchModels({ provider, apiKey: '', baseUrl: 'http://localhost', async fetchImpl(_, init) {
+      const headers = new Headers(init?.headers);
+      assert(!headers.has('authorization') && !headers.has('x-api-key'));
+      return Response.json(['local']);
+    } });
+    assert.deepEqual(result, { ok: true, models: ['local'] });
+  }
+});
+
+test('model discovery bounds body and request, suppresses secrets and classifies failures', async () => {
+  const apiKey = randomUUID();
+  const network = { ok: false, reason: 'network' }, invalid = { ok: false, reason: 'invalid' };
+  for (const status of [401, 403, 404, 405, 501, 429, 500]) {
+    const reason = [401, 403].includes(status) ? 'auth' : [404, 405, 501].includes(status) ? 'unsupported' : 'network';
+    assert.deepEqual(await fetchModels({ apiKey, fetchImpl: async () => new Response(apiKey, { status }) }), { ok: false, reason, status });
+  }
+  for (const body of ['{', 'null', '{}', '[]', '{"data":[]}', JSON.stringify([apiKey]), JSON.stringify(['x'.repeat(1_048_576)])]) {
+    assert.deepEqual(await fetchModels({ apiKey, fetchImpl: async () => new Response(body) }), invalid);
+  }
+  for (const baseUrl of ['http://gateway.example', 'bad', 'https://gateway.example?key=' + apiKey]) {
+    let calls = 0;
+    assert.deepEqual(await fetchModels({ apiKey, baseUrl, fetchImpl: async () => { calls++; throw Error(); } }), invalid);
+    assert.equal(calls, 0);
+  }
+  assert.deepEqual(await fetchModels({ apiKey, fetchImpl: async () => { throw Error(apiKey); } }), network);
+  const stalled = { apiKey, fetchImpl: () => new Promise<Response>(() => {}) };
+  assert.deepEqual(await fetchModels(stalled, undefined, 10), network);
+  assert.deepEqual(await fetchModels({ apiKey, fetchImpl: async () => new Response(new ReadableStream()) }, undefined, 10), network);
+  const controller = new AbortController();
+  const pending = fetchModels(stalled, controller.signal);
+  controller.abort();
+  assert.deepEqual(await pending, network);
+});
+
+test('switching to DeepSeek isolates saved profiles, checkpoints and credentials until explicit reactivation', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'kwcr-roundtrip-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const provider of ['openai', 'anthropic'] as const) {
+    const path = join(root, provider), reload = () => loadConfig(path, {}, true);
+    const apiKey = randomUUID(), vendor = randomUUID();
+    const save = (updates: Parameters<typeof saveConfig>[0]) => saveConfig(updates, path);
+    save({ DEEPSEEK_API_KEY: vendor, DEEPSEEK_REASONING_EFFORT: 'low', DEEPSEEK_MODEL: 'deepseek-flash' });
+    const clean = reload();
+    save({ KWCR_PROVIDER: provider, KWCR_BASE_URL: 'https://gateway.example/v1', KWCR_API_KEY: apiKey,
+      KWCR_MODEL: 'primary', KWCR_THINKING: 'disabled', KWCR_REASONING_EFFORT: 'medium',
+      KWCR_FAST_MODEL: 'screen', KWCR_FAST_EFFORT: 'off', KWCR_DEEP_MODEL: 'reason', KWCR_DEEP_EFFORT: 'max' });
+    const original = reload();
+    const menu = async (...answers: string[]) => {
+      await selectAction(reload(), async () => { assert(answers.length); return answers.shift()!; }, save,
+        { reload, write(text) { assert(!text.includes(apiKey) && !text.includes(vendor)); } });
+      assert.deepEqual(answers, []);
+    };
+    await menu('m', '1', '1', 'q');
+    const { savedCustom, ...active } = reload();
+    assert.deepEqual(active, clean);
+    assert.equal(active.provider, undefined);
+    assert.equal(active.routing, undefined);
+    assert.equal(active.effort, 'low');
+    assert.equal(savedCustom?.apiKey, apiKey);
+    assert.equal(checkpointModel(reload()), checkpointModel(clean));
+    assert.equal(loadConfig(path, { KWCR_CUSTOM_API_KEY: vendor }).savedCustom?.apiKey, vendor);
+    await menu('m', provider === 'openai' ? '3' : '2', '1', 'q');
+    assert.deepEqual(reload(), original);
+    assert.equal(checkpointModel(reload()), checkpointModel(original));
+    for (const profile of ['{', { provider, apiKey }, { provider, extra: 1 }, { provider, thinking: 'yes' },
+      { provider, deepEffort: 'off' }, { provider, baseUrl: 'http://gateway.example' }]) {
+      assert.throws(() => save({ KWCR_CUSTOM_PROFILE: typeof profile === 'string' ? profile : JSON.stringify(profile) }), /KWCR_CUSTOM_PROFILE/);
+    }
+    assert.throws(() => save({ KWCR_CUSTOM_API_KEY: 'bad key' }));
+    assert.deepEqual(reload(), original);
+    save({ KWCR_API_KEY: undefined, KWCR_CUSTOM_API_KEY: vendor });
+    save({ KWCR_PROVIDER: undefined, KWCR_BASE_URL: undefined, KWCR_MODEL: undefined, DEEPSEEK_MODEL: 'deepseek-flash' });
+    assert.equal(reload().savedCustom?.apiKey, undefined);
+  }
+});
+
+test('model discovery trims padded credentials and omits whitespace-only authentication', async () => {
+  for (const provider of ['anthropic', 'openai'] as const) for (const apiKey of ['  fixture-key  ', '   ']) {
+    let headers: Headers | undefined;
+    const result = await fetchModels({ provider, apiKey, async fetchImpl(_, init) {
+      headers = new Headers(init?.headers);
+      return Response.json(['model', ...(apiKey.trim() ? ['echo-fixture-key'] : [])]);
+    } });
+    assert.equal(headers?.get('authorization'), provider === 'openai' && apiKey.trim() ? 'Bearer fixture-key' : null);
+    assert.equal(headers?.get('x-api-key'), provider === 'anthropic' && apiKey.trim() ? 'fixture-key' : null);
+    assert.deepEqual(result, { ok: true, models: ['model'] });
+  }
+});
+
+test('legacy custom fields cannot prevent a clean DeepSeek switch', t => {
+  const root = mkdtempSync(join(tmpdir(), 'kwcr-legacy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, 'config');
+  const back = { KWCR_PROVIDER: undefined, DEEPSEEK_MODEL: 'deepseek-flash' };
+  const baseUrl = 'https://api.openai.com/v1';
+  saveConfig({ KWCR_PROVIDER: 'openai', KWCR_MODEL: 'my model', KWCR_BASE_URL: baseUrl }, file);
+  assert.equal(loadConfig(file, {}).model, 'my model');
+  saveConfig(back, file);
+  assert.deepEqual(loadConfig(file, {}, true).savedCustom, { provider: 'openai', baseUrl });
+  writeFileSync(file, ['KWCR_PROVIDER=anthropic', 'KWCR_BASE_URL=http://gateway.example', 'KWCR_MODEL=',
+    'KWCR_FAST_MODEL=bad name', 'KWCR_DEEP_MODEL=valid', 'KWCR_THINKING=invalid', 'KWCR_FAST_EFFORT=',
+    'KWCR_DEEP_EFFORT=off', 'KWCR_REASONING_EFFORT=unknown'].join('\n'));
+  saveConfig(back, file);
+  const config = loadConfig(file, {}, true);
+  assert.equal(config.provider, undefined);
+  assert.equal(config.routing, undefined);
+  assert.deepEqual(config.savedCustom, { provider: 'anthropic', deepModel: 'valid' });
 });

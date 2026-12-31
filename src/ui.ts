@@ -2,10 +2,11 @@ import { stripVTControlCharacters } from 'node:util';
 import { readFileSync } from 'node:fs';
 import type { RepoSummary } from './repo/scope.js';
 import { allowsKeyless } from './config.js';
-import type { Effort, FileDiff, Language } from './types.js';
+import type { Effort, FileDiff, Language, ModelRouting } from './types.js';
+import { customModels } from './llm/providers.js';
 import type { BalanceInfo, ClientConfig } from './llm/deepseek.js';
 export { compareBase, probeRepo, probeBases, type RepoSummary } from './repo/scope.js';
-import { displayText } from './security/guard.js';
+import { configSecrets, displayText } from './security/guard.js';
 
 export { displayText } from './security/guard.js';
 
@@ -231,10 +232,22 @@ function localizeBalance(text: string, lang: Language) {
   return text.replace(/（不足）$/, ' (low)');
 }
 
-type HeaderConfig = Thinking & Pick<ClientConfig, 'apiKey' | 'model' | 'provider' | 'baseUrl'> & { lang?: Language };
+type HeaderConfig = Thinking & Pick<ClientConfig, 'apiKey' | 'model' | 'provider' | 'baseUrl'> & {
+  lang?: Language; routing?: ModelRouting; savedCustom?: { apiKey?: string };
+};
+export function formatModelBadge(config: Pick<HeaderConfig, 'provider' | 'model' | 'routing'>, lang: Language = 'zh') {
+  if (!config.provider || config.provider === 'deepseek') return config.model ?? 'deepseek-flash';
+  const anthropic = config.provider === 'anthropic';
+  const model = config.model ?? customModels[config.provider];
+  const tiers = 1 + Number(!!config.routing?.fast) + Number(!!config.routing?.deep);
+  return (anthropic ? 'Anthropic' : 'OpenAI') + ' · ' + model + (tiers > 1 ? ` (${tiers}${lang === 'en' ? ' tiers' : '档'})` : '');
+}
+export function displaySetting(text: string, config: Pick<HeaderConfig, 'apiKey' | 'savedCustom'>) {
+  return displayText(text, configSecrets(config));
+}
 export function account(config: HeaderConfig, balance?: BalanceInfo, width = 66) {
   const lang = config.lang ?? 'zh', t = (zh: string, en: string) => lang === 'en' ? en : zh;
-  const balanceText = balance ? displayText(localizeBalance(balance.text, lang), config.apiKey) : '';
+  const balanceText = balance ? displaySetting(localizeBalance(balance.text, lang), config) : '';
   const keyless = !config.apiKey.trim() && allowsKeyless(config);
   const missingKey = !config.apiKey.trim() && !keyless;
   const balLabel = t('余额', 'Bal');
@@ -248,7 +261,7 @@ export function account(config: HeaderConfig, balance?: BalanceInfo, width = 66)
 }
 export function renderHeader(repo: RepoSummary, config: HeaderConfig, columns: number, color: boolean, rows = 40, balance?: BalanceInfo): string {
   const t = (zh: string, en: string) => config.lang === 'en' ? en : zh, p = palette(color), w = Math.max(1, Math.min(columns - 2, 92));
-  const clean = (v: string) => displayText(v, config.apiKey), base = repo.bases[0];
+  const clean = (v: string) => displaySetting(v, config), base = repo.bases[0];
   const branch = repo.branch === '未提交' ? t('未提交', 'unborn') : repo.branch;
   const location = repo.isGit ? clean(`${repo.name} · ${branch}`) : t('未在 Git 仓库（按 r 指定）', 'No Git repo (press r)');
   const baseline = !repo.isGit ? t('○ 待选仓库', '○ Select repo') : base
@@ -301,7 +314,7 @@ export function dashboard(c: ReturnType<typeof canvas>, height: number, state: {
   const { w, p, center, apart, size, hint, rule, finish } = c;
   const { repo, scope, base, target, config, preview, funds, message, color, animation, hasLast, loading } = state;
   const en = config.lang === 'en', t = (zh: string, english: string) => en ? english : zh;
-  const fit = (s: string) => displayText(s, config.apiKey);
+  const fit = (s: string) => displaySetting(s, config);
   const full = w >= 66 && height >= 24, outside = !repo?.isGit;
   const names = en ? ['Branch','Working tree','Staged','Latest commit','Compare'] : ['当前分支','工作区','暂存区','最近提交','自选对比'];
   const dot = p.muted('  ·  '), last = repo?.commits[0], count = preview?.files.length;
@@ -332,11 +345,18 @@ export function dashboard(c: ReturnType<typeof canvas>, height: number, state: {
     keys = [hint('← →', t('切换范围','Switch scope')), target && hint('Space',t('预览变更','Preview')), hint('Tab',t('范围列表','Scopes'))].filter(Boolean).join('    ');
   }
   const primary = loading ? p.brand(t('正在读取变更…  Esc 返回','Loading changes…  Esc Back')) : p.primary('  Enter  ') + p.activeRow('  ' + label + '  ›  ');
-  const summary = hint('s',t('设置','Settings')) + dot + fit(config.model ?? 'deepseek-flash') + dot +
-    t('思考 ','Effort ') + (config.thinking === false ? t('关','off') : config.effort ?? 'high') + dot + t('中文', 'EN');
+  const badge = fit(formatModelBadge(config, config.lang));
+  const oversized = full && (!config.provider || config.provider === 'deepseek') && size(badge) > w;
+  const prefix = hint('s', t('设置', 'Settings')) + (oversized ? '' : full ? dot : '  ');
+  const suffix = full ? dot + t('思考 ', 'Effort ') + (config.thinking === false ? t('关', 'off') : config.effort ?? 'high') + dot + t('中文', 'EN') : '';
+  const safe = t('◇ 严格只读', '◇ Read-only');
+  const room = w - size(prefix + suffix) - 2;
+  const safety = p.accent(size(badge + safe) <= room ? safe : t('◇ 只读', '◇ RO'));
+  const summary = apart(prefix + (oversized ? '' : clipCols(badge, room - size(safety))) + suffix, safety);
+  const settings = oversized ? [badge, summary] : [summary];
   const links = [hint('m',t('模型','Model')),hint('t',t('思考','Effort')), !outside && hint('r',t('换仓库','Repo')),
     !scope && (repo?.bases.length ?? 0) > 1 && hint('b',t('基线','Base')), hasLast && hint('v',t('上次结果','Last'))].filter((v): v is string => !!v);
-  const safe = p.accent(t('◇ 严格只读','◇ Read-only')), quit = hint('q',t('退出','Quit'));
+  const quit = hint('q',t('退出','Quit'));
   const ending = (full && funds ? funds + '    ' : '') + quit;
   const language = hint('l',t('EN','中文'));
   const shortcuts = [[...links,hint('l',t('English','中文'))].join('   '), [...links,language].join('  ')]
@@ -344,7 +364,7 @@ export function dashboard(c: ReturnType<typeof canvas>, height: number, state: {
     [...links.map(link => p.brand(stripVTControlCharacters(link)[0])), language].join('  ');
   const footer = apart(shortcuts, ending);
   if (!full) return finish([apart(p.brand('◆ KWCR'), funds), bar, center(subject), center(note), center(primary),
-    center(size(keys) <= w ? keys : outside ? '' : '← →   Space   Tab'), rule(), apart(hint('s',t('设置','Settings')) + '  ' + fit(config.model ?? 'deepseek-flash'), safe),
+    center(size(keys) <= w ? keys : outside ? '' : '← →   Space   Tab'), rule(), ...settings,
     message, footer],state.nav);
   const mark = masthead(color, animation ? Math.floor((Date.now() - animation) / 45) : -1);
   const top = [...mark.map(center), '', bar];
@@ -359,7 +379,7 @@ export function dashboard(c: ReturnType<typeof canvas>, height: number, state: {
     }
   }
   top.push('', center(subject), center(note), '', center(primary), '', center(keys), '');
-  const bottom = [rule(), apart(summary, safe), message, footer];
+  const bottom = [rule(), ...settings, message, footer];
   if (height < 28 || w < 80) return finish([...top,...bottom],state.nav);
   const fixedLines = [...top,...bottom].reduce((n,line) => n + wrapCols(stripVTControlCharacters(line),w,true).length,0);
   const spare = height - fixedLines - 2;

@@ -12,7 +12,7 @@ import { review } from './review/loop.js';
 import { interactive, waitNextAction } from './interactive.js';
 import { displayReport, inspectReport, summarizeDiff, formatReport, formatSavedPath, formatStatus, SCHEMA_VERSION } from './report.js';
 import { formatSarif } from './sarif.js';
-import { hash, redactPayload } from './security/guard.js';
+import { configSecrets, hash, redactPayload } from './security/guard.js';
 import { createProgress, createTrace } from './trace.js';
 import type { Language, ReviewResult } from './types.js';
 import { appVersion, wrapCols, formatThinking, displayText, formatErrorHint, palette, useColor } from './ui.js';
@@ -73,7 +73,7 @@ async function session(): Promise<number> {
     animate = false;
     if (!action || controller.signal.aborted) break;
     repoDir = action.repoDir;
-    const label = action.label, root = action.repoDir, arg = action.args.at(-1)!;
+    const label = displayText(action.label, outputSecrets()), root = action.repoDir, arg = action.args.at(-1)!;
     currentReview = new AbortController();
     const signal = AbortSignal.any([controller.signal, currentReview.signal]);
     let show: ((nested: boolean) => ReturnType<typeof inspectReport>) | undefined;
@@ -81,7 +81,7 @@ async function session(): Promise<number> {
     const wasRaw = process.stdin.isRaw;
     try {
       if (raw) { process.stdin.setRawMode(true); process.stdin.on('data', stopInput).resume(); }
-      const title = wrapCols(displayText(`◆ KWCR · ${label}`, ''),Math.max(2,(process.stdout.columns || 80)-1),true).join('\n');
+      const title = wrapCols(`◆ KWCR · ${label}`,Math.max(2,(process.stdout.columns || 80)-1),true).join('\n');
       console.log(`\n${palette(useColor(process.stdout)).brand(title)}\n`);
       await main(action.args, signal, label, (result, lang, model, depth, elapsed, notes) => {
         show = nested => inspectReport(result, label, lang, controller.signal, nested, elapsed,notes);
@@ -146,7 +146,7 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     const settings = values['dry-run'] ? undefined : load(values.lang);
     const result = await runEvaluation({ suite, ids: values.cases?.split(','), runs,
       model: settings ? configuredModel(settings) : undefined, signal });
-    console.log(JSON.stringify(redactPayload(result, settings ? [settings.apiKey] : [], true), null, 2));
+    console.log(JSON.stringify(redactPayload(result, outputSecrets(settings), true), null, 2));
     return signal.aborted ? 2 : result.passed ? 0 : 1;
   }
   if (command !== 'check') throw new Error(t('未知命令，请查看 --help。', 'Unknown command. See --help.'));
@@ -188,7 +188,8 @@ async function main(input: string[], signal: AbortSignal, label?: string,
   if (range && (range.length !== 2 || range.some(ref => !ref.trim() || ref.startsWith('.')))) throw new Error(t('--range 格式应为 BASE..HEAD。', 'Expected BASE..HEAD'));
   const config = load(values.lang);
   const { lang } = config;
-  const progress = createProgress({ session: label ? { label, model: config.model ?? 'deepseek-flash', effort: formatThinking(config, lang) } : undefined, color: useColor(process.stderr), lang, apiKey: config.apiKey,
+  const secrets = outputSecrets(config);
+  const progress = createProgress({ session: label ? { label, model: config.model ?? 'deepseek-flash', effort: formatThinking(config, lang) } : undefined, color: useColor(process.stderr), lang, apiKey: secrets,
     enabled: !values.json && !values.sarif && !values.explain && Boolean(process.stderr.isTTY) && process.env.TERM !== 'dumb' });
   let trace: ReturnType<typeof createTrace> | undefined;
   try {
@@ -202,7 +203,7 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     const [protectedDirs, targetLabel] = await Promise.all([dirs, values.range ?? commit ?? branch()]);
     const reportTarget = resolveReportRoot(values.out);
     const save = !values['no-save'] && validateReportRoot(reportTarget, protectedDirs) === 'ok';
-    trace = createTrace({ path: values.trace, explain: values.explain, protectedDirs, secrets: [config.apiKey] });
+    trace = createTrace({ path: values.trace, explain: values.explain, protectedDirs, secrets });
     progress.phase('policy');
     const prepared = await prepareReviewInputs({ source: rawSource, configPath: values.config, baselinePath: values.baseline,
       contextPath: values.context, cliFailOn: failOn, signal });
@@ -225,7 +226,7 @@ async function main(input: string[], signal: AbortSignal, label?: string,
           return deltas.get(key)!;
         };
         historySource = { ...prepared.source, inspectDelta: cached };
-        previous = await findPreviousReport(reportTarget.root, protectedDirs[0], protectedDirs, meta, config.apiKey, async sha => (await cached(sha)).ancestor);
+        previous = await findPreviousReport(reportTarget.root, protectedDirs[0], protectedDirs, meta, secrets, async sha => (await cached(sha)).ancestor);
         signal.throwIfAborted();
       }
     }
@@ -234,7 +235,7 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     const rawResult = await review(prepared.source, configuredModel(config), {
       deep: values.deep, routing: config.routing, resume: values.resume, diagnostics,
       ...((!values['no-save'] || values.resume || process.env.KWCR_CHECKPOINT_DIR?.trim()) && {
-        checkpoint: { repoHash: meta.repoHash, policyHash: meta.policyHash, protectedDirs, secrets: [config.apiKey, ...envSecrets()],
+        checkpoint: { repoHash: meta.repoHash, policyHash: meta.policyHash, protectedDirs, secrets,
           model: checkpointModel(config) },
       }),
       lang, reReview, failOn: prepared.failOn, context: prepared.context, maxSteps, maxTokens, maxDurationMs, ...(values['no-shard'] ? { shard: false } : {}),
@@ -246,7 +247,7 @@ async function main(input: string[], signal: AbortSignal, label?: string,
           completed: number; total: number; status: string; verifiedFindings: { severity: string; title: string; path: string; line: number }[];
         };
         console.error(t('分片', 'Shard') + ' ' + completed + '/' + total + ' ' + status);
-        for (const f of verifiedFindings) console.error(displayText(`[${f.severity}] ${f.title} · ${f.path}:${f.line}`, config.apiKey));
+        for (const f of verifiedFindings) console.error(displayText(`[${f.severity}] ${f.title} · ${f.path}:${f.line}`, secrets));
       }
     }, signal);
     progress.stop();
@@ -254,32 +255,32 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     result.meta = meta;
     const elapsedMs = Date.now() - started;
     if (values.sarif && result.status === 'FAILED') {
-      const message = redactPayload(result.limitations, [config.apiKey, ...envSecrets()], true).join('\n');
+      const message = redactPayload(result.limitations, secrets, true).join('\n');
       console.error([formatStatus(result.status, result.exitCode, lang), message, formatErrorHint(message, lang)].filter(Boolean).join('\n'));
     }
-    console.log(values.sarif ? formatSarif(result, config.apiKey)
-      : formatReport(result, elapsedMs, values.json ?? false, config.apiKey, useColor(process.stdout), process.stdout.columns || 80, lang));
+    console.log(values.sarif ? formatSarif(result, secrets)
+      : formatReport(result, elapsedMs, values.json ?? false, secrets, useColor(process.stdout), process.stdout.columns || 80, lang));
     const notes: string[] = [];
     if (save) {
       const saved = saveReviewReport({ ...reportTarget, repoRoot: protectedDirs[0], targetLabel, mode: meta.mode,
-        model: config.model ?? 'deepseek-flash', result, elapsedMs, apiKey: config.apiKey, protectedDirs, lang });
+        model: config.model ?? 'deepseek-flash', result, elapsedMs, apiKey: secrets, protectedDirs, lang });
       if ('skipped' in saved) {
-        if (saved.warning) { notes.push(displayText(saved.warning,config.apiKey)); console.error(notes.at(-1)); }
+        if (saved.warning) { notes.push(displayText(saved.warning, secrets)); console.error(notes.at(-1)); }
       } else if (!values.json && !values.sarif) {
         const subpath = relative(homedir(), join(reportTarget.root, basename(dirname(saved.dir)), basename(saved.dir)));
         const path = isAbsolute(subpath) || subpath === '..' || subpath.startsWith('..' + sep) ? saved.dir : '~/' + subpath;
-        notes.push(formatSavedPath(join(path,'report.md'),config.apiKey,lang,false,80));
-        console.log(formatSavedPath(path, config.apiKey, lang, useColor(process.stdout), process.stdout.columns || 80));
+        notes.push(formatSavedPath(join(path, 'report.md'), secrets, lang, false, 80));
+        console.log(formatSavedPath(path, secrets, lang, useColor(process.stdout), process.stdout.columns || 80));
       }
     }
     if (canResume(rawResult) && !values.json && !values.sarif) {
       const replay = args.filter((arg, i) => arg !== '--resume' && arg !== '--trace' && !arg.startsWith('--trace=') && args[i - 1] !== '--trace');
       const quoted = replay.map(arg => /^[a-zA-Z0-9./_:@=-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'");
       const command = ['kwcr', 'check', ...quoted, '--resume'].join(' ');
-      notes.push(t('继续审查请运行 ', 'Resume with ') + redactPayload(command, [config.apiKey, ...envSecrets()], true).replace(/[\n\r]/g, ' '));
+      notes.push(t('继续审查请运行 ', 'Resume with ') + redactPayload(command, secrets, true).replace(/[\n\r]/g, ' '));
       console.log(notes.at(-1));
     }
-    onReport?.(displayReport(result, config.apiKey, lang), lang, config.model ?? 'deepseek-flash', config.thinking === false ? 'off' : config.effort ?? 'high',elapsedMs,notes);
+    onReport?.(displayReport(result, secrets, lang), lang, config.model ?? 'deepseek-flash', config.thinking === false ? 'off' : config.effort ?? 'high',elapsedMs,notes);
     return result.exitCode;
   } finally { progress.stop(); trace?.close(); }
 }
@@ -292,9 +293,16 @@ function outputLanguage(args: string[], fallback: Language = 'zh'): Language {
 
 function envSecrets() {
   return [
-    process.env.KWCR_API_KEY ?? '', process.env.DEEPSEEK_API_KEY ?? '',
+    process.env.KWCR_API_KEY ?? '', process.env.KWCR_CUSTOM_API_KEY ?? '', process.env.DEEPSEEK_API_KEY ?? '',
     process.env.OPENAI_API_KEY ?? '', process.env.ANTHROPIC_API_KEY ?? '',
   ];
+}
+
+function outputSecrets(config?: ReturnType<typeof loadConfig>) {
+  const keys = envSecrets().map(key => key.trim());
+  try { keys.push(...configSecrets(config ?? loadConfig())); }
+  catch { return keys; }
+  return [...new Set(keys.filter(Boolean))];
 }
 
 function printError(error: unknown, aborted: boolean, args: string[]): number {
@@ -305,7 +313,7 @@ function printError(error: unknown, aborted: boolean, args: string[]): number {
   const message = error instanceof Error && error.name !== 'TypeError' ? error.message
     : lang === 'en' ? 'Invalid configuration or arguments. See --help.' : '配置或参数无效，请查看 --help。';
   const payload = { schemaVersion: SCHEMA_VERSION, status, exitCode, message };
-  const clean = redactPayload(payload, envSecrets(), true);
+  const clean = redactPayload(payload, outputSecrets(), true);
   if (args[0] === 'eval' || args.includes('--json')) console.error(JSON.stringify(clean));
   else {
     console.error(forTerminal([formatStatus(status, exitCode, lang), clean.message, formatErrorHint(clean.message, lang)].filter(Boolean).join('\n'), process.stderr));

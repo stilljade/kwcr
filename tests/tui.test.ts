@@ -12,7 +12,7 @@ import { loadConfig, saveConfig } from '../src/config.js';
 import { pickRaw, selectAction } from '../src/interactive.js';
 import { createScreen } from '../src/terminal.js';
 import { createProgress } from '../src/trace.js';
-import { displayWidth, isLightTerminal, palette, renderHeader, type RepoSummary } from '../src/ui.js';
+import { canvas, displayWidth, formatModelBadge, isLightTerminal, palette, renderHeader, type RepoSummary } from '../src/ui.js';
 
 const sampleRepo: RepoSummary = {
   isGit: true,
@@ -241,7 +241,10 @@ test('alternate screen atomic redraw leaves zero reflow ghosts across 94x30 -> 6
           assert.equal(vt.snapshot().match(/▌/g)?.length, 1);
           stdin.write('\x1bm');
         } else if (step === 1) {
-          assert.match(vt.snapshot(), /◈ Switch model[\s\S]*✓ Recommended/);
+          assert.match(vt.snapshot(), /◈ Switch model[\s\S]*DeepSeek official +✓ deepseek-flash/);
+          stdin.write('qQ\r');
+        } else if (step === 2) {
+          assert.match(vt.snapshot(), /◈ DeepSeek official[\s\S]*✓ Recommended/);
           resizeTo(40, 12);
           const model40 = vt.snapshot();
           assert((model40.match(/Recommended/g)?.length ?? 0) <= 1, model40);
@@ -252,6 +255,9 @@ test('alternate screen atomic redraw leaves zero reflow ghosts across 94x30 -> 6
           stdin.write('\x1b[B');
           assert.match(vt.snapshot(), /▌ +deepseek-v4-pro/);
           stdin.write('\x1b');
+        } else if (step === 3) {
+          assert.match(vt.snapshot(), /◈ Switch model/);
+          stdin.write('\x1b');
         } else {
           resizeTo(161, 58);
           assert.match(vt.snapshot(), /○ Branch.*● Working tree/);
@@ -260,7 +266,7 @@ test('alternate screen atomic redraw leaves zero reflow ghosts across 94x30 -> 6
           assert.match(vt.snapshot(), /l English/);
           stdin.write('l');
           assert.match(vt.snapshot(), /l 中文/);
-          assert.equal(pickCall, 3);
+          assert.equal(pickCall, 5);
           resizeTo(94, 30);
           const back94 = vt.snapshot();
           assert.doesNotMatch(back94, /10\/10/, back94);
@@ -533,3 +539,176 @@ test('progress floors shard bar until 25/25, preserves 24/25 and time on 40 colu
     tiny.stop();
   }
 });
+
+test('model badges distinguish providers and count only configured tiers', () => {
+  const routing = { fast: { thinking: false }, deep: { thinking: true } };
+  assert.equal(formatModelBadge({}, 'en'), 'deepseek-flash');
+  assert.equal(formatModelBadge({ provider: 'deepseek', model: 'deepseek-v4-pro', routing }, 'zh'), 'deepseek-v4-pro');
+  assert.equal(formatModelBadge({ provider: 'anthropic', model: 'claude' }, 'en'), 'Anthropic · claude');
+  assert.equal(formatModelBadge({ provider: 'openai', model: 'gpt-5', routing }, 'en'), 'OpenAI · gpt-5 (3 tiers)');
+  assert.equal(formatModelBadge({ provider: 'openai', routing: { deep: routing.deep } }, 'zh'), 'OpenAI · gpt-5 (2档)');
+});
+
+const viewports = [[40, 12], [60, 15], [80, 24], [124, 41], [161, 58]];
+const esc = '\x1b';
+for (const lang of ['zh', 'en'] as const) {
+  const en = lang === 'en';
+  const checkFrame = (lines: string[], columns: number, rows: number) => {
+    const plain = lines.map(stripVTControlCharacters);
+    assert(plain.length < rows && plain.every(line => displayWidth(line) < columns), plain.join('\n'));
+    const text = plain.join('\n');
+    if (en) assert.doesNotMatch(text.replaceAll('l 中文', ''), /\p{Script=Han}/u);
+    return text;
+  };
+  test(lang + ' three-tier dashboard keeps the read-only badge on the settings row', async () => {
+    await selectAction({ lang, apiKey: 'fixture-key', provider: 'anthropic', model: 'claude-sonnet-4-5',
+      routing: { fast: { thinking: false }, deep: { thinking: true } } }, async () => assert.fail(), () => assert.fail(), {
+      repo: { ...sampleRepo, name: 'example', commits: [], branches: [] }, color: true,
+      async pick(_, __, frame) {
+        for (const [columns, rows] of viewports) {
+          const lines = frame.render(0, false, undefined, { columns, rows });
+          const text = checkFrame(lines, columns, rows);
+          const summary = text.split('\n').filter(line => line.includes('◇'));
+          assert.equal(summary.length, 1, text);
+          assert.match(summary[0], en ? /s Settings .*Anthropic.*  ◇ (Read-only|RO) *$/ : /s 设置 .*Anthropic.*  ◇ (严格只读|只读) *$/);
+          assert(displayWidth(summary[0].trim()) <= canvas(columns, rows, false).w);
+        }
+        return undefined;
+      },
+    });
+  });
+
+  test(lang + ' raw provider hub, live filtering, tier edits, refresh and cancellation fit all viewports', async t => {
+    const root = tempDir(t);
+    for (const [columns, rows] of viewports) {
+      const file = join(root, String(columns));
+      const reload = () => loadConfig(file, {});
+      saveConfig({ KWCR_LANG: lang, KWCR_PROVIDER: 'openai', KWCR_BASE_URL: 'http://localhost', KWCR_MODEL: 'primary' }, file);
+      const frames: string[] = [];
+      const snapshots: ReturnType<typeof reload>[] = [];
+      const keys = [
+        'sm', 'qQ\r',
+        '1', 'qQ\x7f\x1b\x1b',
+        '1', '\x1b[6~\x1b[5~\x1b[F\x1b[H\x1b[B\x1b[Agpt-5x\b\r',
+        '2', 'claude\r', esc,
+        '2', 'claude\r', 'q\r',
+        '3', 'new-id\r', '2',
+        '2', '\x1b[H\r',
+        '1', '\x1b[F\r', esc,
+        '5', esc, esc, 'q\x1bq',
+      ];
+      const remote = ['gpt-5', 'claude', ...Array.from({ length: 25 }, (_, i) => 'sample-' + i), 'primary'];
+      let loads = 0;
+      await selectAction(reload(), async () => assert.fail(), changes => {
+        saveConfig(changes, file);
+        snapshots.push(reload());
+      }, {
+        columns, rows, reload, color: true,
+        async loadModels(cfg) {
+          assert.equal(cfg.provider, 'openai');
+          return ++loads === 1 ? { ok: true, models: remote } : { ok: false, reason: 'unsupported' };
+        },
+        pick(items, title, frame) {
+          const input = Object.assign(new PassThrough(), { isRaw: false, setRawMode() {} });
+          const pending = pickRaw(items, {
+            stdin: input as unknown as NodeJS.ReadStream, stdout: { write: () => true }, columns, rows, title,
+            frame, signal: new AbortController().signal, color: true,
+            screen: { clear() {}, draw(lines) { frames.push(checkFrame(lines, columns, rows)); } },
+          });
+          assert(keys.length, title);
+          input.write(keys.shift()!);
+          return pending;
+        },
+      });
+      assert.deepEqual(keys, []);
+      assert.equal(loads, 2);
+      assert.equal(snapshots.length, 5);
+      assert.equal(snapshots[0].model, 'gpt-5');
+      assert.deepEqual(snapshots[1].routing?.fast, { model: 'claude', thinking: false });
+      assert.deepEqual(snapshots[2].routing?.deep, { model: 'new-id', thinking: true, effort: 'max' });
+      assert.equal(snapshots[3].routing?.fast, undefined);
+      assert.deepEqual(snapshots[3].routing?.deep, snapshots[2].routing?.deep);
+      assert.equal(snapshots[4].routing, undefined);
+      const hub = frames.find(text => text.includes(en ? 'DeepSeek official' : 'DeepSeek 官方'))!;
+      assert.match(hub, en ? /Custom · Anthropic/ : /自定义接入（Anthropic）/);
+      assert.match(hub, /▌ +.*OpenAI-compatible[\s\S]*✓ primary/);
+      assert.equal(hub.match(/✓/g)?.length, 1);
+      const output = frames.join('\n');
+      const firstPicker = frames.find(text => text.includes(en ? 'Filter: ' : '筛选: '))!;
+      assert.match(firstPicker, /▌ +primary +✓/);
+      assert.match(firstPicker, columns >= 60 ? en ? /Type to filter/ : /输入筛选/ : /↑↓ Enter Esc/);
+      assert.match(output, /: qQ +(\(0\/28\))/);
+      assert.match(output, /: gpt-5 +\(1\/28\)/);
+      assert.match(output, en ? /Use "new-id"/ : /使用 "new-id"/);
+      assert.match(output, /\/v1\/models/);
+      assert.match(output, en ? /Current standard/ : /当前 standard/);
+    }
+  });
+
+  test(lang + ' numbered custom setup, endpoint edit, cache invalidation and manual fallback', async t => {
+    const root = tempDir(t);
+    for (const [columns, rows] of viewports) {
+      const file = join(root, String(columns)), reload = () => loadConfig(file, {});
+      saveConfig({ KWCR_LANG: lang, DEEPSEEK_API_KEY: 'fixture' }, file);
+      const answers = ['m', 'q', '2', '', 'fixture-value', '2', 'm', '', '1', '1',
+        '2', '2', '3', '3', '1', '1', '4', 'https://gateway.example/v1', '', '1', '3', 'manual', esc, esc,
+        'm', '3', 'http://localhost', '', 'fallback', 'q'];
+      const loads: string[] = [], screens: string[] = [];
+      const snapshots: ReturnType<typeof reload>[] = [];
+      await selectAction(reload(), async (text, hidden) => {
+        assert(answers.length, text);
+        if (en) assert.doesNotMatch(text, /\p{Script=Han}/u);
+        if (/api key/i.test(text)) assert(hidden);
+        return answers.shift()!;
+      }, changes => {
+        saveConfig(changes, file);
+        snapshots.push(reload());
+      }, {
+        columns, rows, reload,
+        write(text) { screens.push(checkFrame(text.trimEnd().split('\n'), columns, rows)); },
+        async loadModels(cfg) {
+          loads.push(cfg.baseUrl!);
+          if (cfg.provider === 'openai') return { ok: false, reason: 'network' };
+          assert.equal(cfg.apiKey, 'fixture-value');
+          if (cfg.baseUrl?.includes('gateway')) return { ok: false, reason: 'auth' };
+          return { ok: true, models: ['first', 'second', 'first'] };
+        },
+      });
+      assert.deepEqual(answers, []);
+      assert.deepEqual(loads, ['https://api.anthropic.com/v1', 'https://api.anthropic.com/v1', 'https://gateway.example/v1', 'http://localhost']);
+      assert.equal(snapshots[0].model, 'second');
+      assert.equal(snapshots[1].model, 'first');
+      assert.equal(snapshots[2].routing?.fast?.effort, 'medium');
+      assert.equal(snapshots[3].routing?.deep?.effort, 'high');
+      assert.equal(snapshots[4].apiKey, 'fixture-value');
+      assert.equal(snapshots[5].model, 'manual');
+      assert.equal(reload().model, 'fallback');
+      assert.equal(reload().routing, undefined);
+      assert.match(screens.join('\n'), en ? /Authentication failed/ : /认证失败/);
+      assert(!screens.join('').includes('fixture-value'));
+    }
+  });
+
+  test(lang + ' Esc returns through model prompts and submenus without changes or warnings', async () => {
+    const cancel = async (config: Parameters<typeof selectAction>[0], ...answers: string[]) => {
+      await selectAction({ lang, ...config }, async text => {
+        assert(answers.length, text);
+        if (en) assert.doesNotMatch(text, /\p{Script=Han}/u);
+        return answers.shift()!;
+      }, () => assert.fail('unexpected write'), {
+        write(text) {
+          assert.doesNotMatch(text, /无效|请输入有效|Invalid|Enter a valid|✓ .*已更新|updated|saved-key-value/);
+          if (en) assert.doesNotMatch(text, /\p{Script=Han}/u);
+        },
+      });
+      assert.deepEqual(answers, []);
+    };
+    await cancel({ apiKey: '' }, esc, 'q');
+    await cancel({ apiKey: 'fixture' }, 'm', '1', '3', esc, esc,
+      '2', esc, '2', '', esc, '3', '', 'fixture', esc, '3', 'http://localhost', '', esc, esc, 'q');
+    await cancel({ apiKey: 'fixture', savedCustom: { provider: 'anthropic', apiKey: 'saved-key-value', model: 'saved-key-value' } },
+      'm', '2', esc, esc, 'q');
+    await cancel({ apiKey: 'fixture', provider: 'openai', model: 'primary' }, 'm', '3',
+      '4', esc, '4', '', esc, '1', '2', esc, esc, '2', '1', esc, '3', '1', esc, esc, esc, 'q');
+  });
+}

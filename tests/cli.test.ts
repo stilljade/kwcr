@@ -9,16 +9,19 @@ import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { fixtureEnvironment, initializeFixture, synthetic } from '../eval/fixture.js';
+import { saveReviewReport } from '../src/archive.js';
+import { configSecrets } from '../src/security/guard.js';
+import { formatSarif } from '../src/sarif.js';
 import { loadConfig, saveConfig } from '../src/config.js';
 import { cycleThinking, decodeKey, pickRaw, reduceSelection, selectAction, waitNextAction } from '../src/interactive.js';
 import { emptyUsage, fetchBalance } from '../src/llm/deepseek.js';
-import { displayReport, resultFrame, formatArchiveMarkdown, formatReport, formatStatus } from '../src/report.js';
+import { previewFrame, summarizeDiff, formatSavedPath, displayReport, resultFrame, formatArchiveMarkdown, formatReport, formatStatus } from '../src/report.js';
 import { localFindings } from '../src/review/verify.js';
 import { createPrompt, createScreen } from '../src/terminal.js';
 import type { Finding, ReviewResult } from '../src/types.js';
 
 import { createProgress } from '../src/trace.js';
-import { clipCols, displayWidth, formatErrorHint, formatThinking, maskKey, probeBases, probeRepo, renderHeader, useColor, type RepoSummary } from '../src/ui.js';
+import { canvas, clipCols, displayWidth, formatErrorHint, formatThinking, maskKey, probeBases, probeRepo, renderHeader, useColor, type RepoSummary } from '../src/ui.js';
 
 const bin = fileURLToPath(new URL('../bin/kwcr.mjs', import.meta.url));
 const sourceCli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
@@ -324,20 +327,20 @@ test('English settings localize model and thinking menus, credentials, input err
   const onboard = await runEnglish(['bad key', 'sample-auth-value', 'q'], englishRepo, '');
   assert.deepEqual(onboard.prompts.map(p => Boolean(p.hidden)), [true, true, false]);
   assert.doesNotMatch(onboard.output, /sample-auth-value/);
-  const result = await runEnglish(['6', '3', 'another-model', '7', '4', '9', 'new-fixture-value', '8', join(temporary(t), 'missing'), 'q']);
+  const result = await runEnglish(['6', '1', '3', 'another-model', '7', '4', '9', 'new-fixture-value', '8', join(temporary(t), 'missing'), 'q']);
   assert.match(result.output, /another-model/);
   assert.match(result.output, /Thinking effort +off/);
   assert.match(result.output, /API key updated[\s\S]*No Git repository found/);
   assert.doesNotMatch(result.output, /new-fixture-value/);
-  const local = await runEnglish(['6', '4', 'http://localhost/v1', 'local-model', '', '6', '\x1b', 'q']);
+  const local = await runEnglish(['6', '3', 'http://localhost/v1', '', 'local-model', '6', '\x1b', 'q']);
   assert.match(local.output, /OpenAI-compatible/);
   assert.match(local.output, /Local keyless/);
   assert(local.prompts.some(p => p.hidden && /API key/i.test(p.text)));
-  const invalid = await runEnglish(['6', '4', 'http://gateway.example/v1', '6', '4', '', 'bad model', '6', '4', '', 'remote-model', '', 'q']);
+  const invalid = await runEnglish(['6', '3', 'http://gateway.example/v1', '3', '', 'fixture', 'bad model', '3', '', '', '\x1b', 'q']);
   assert.deepEqual(invalid.saved, []);
   assert.match(invalid.output, /Invalid base URL[\s\S]*valid model name[\s\S]*valid API key/);
   assert(invalid.prompts.some(p => p.hidden && /API key/i.test(p.text)));
-  const remote = await runEnglish(['6', '4', '', 'remote-model', 'fixture-auth-value', 'q']);
+  const remote = await runEnglish(['6', '3', '', 'fixture-auth-value', 'remote-model', 'q']);
   assert.equal(remote.saved[0].KWCR_MODEL, 'remote-model');
   assert.doesNotMatch(remote.output, /fixture-auth-value/);
 });
@@ -481,35 +484,40 @@ const deepSeekModel = (model: string) => ({
   KWCR_PROVIDER: undefined, KWCR_BASE_URL: undefined, KWCR_MODEL: undefined, KWCR_API_KEY: undefined, DEEPSEEK_MODEL: model,
 });
 
+const clearCustom = {
+  KWCR_FAST_MODEL: undefined, KWCR_FAST_EFFORT: undefined, KWCR_DEEP_MODEL: undefined, KWCR_DEEP_EFFORT: undefined,
+  KWCR_CUSTOM_PROFILE: undefined, KWCR_CUSTOM_API_KEY: undefined,
+};
+
 test('numbered model menu configures a local endpoint, requires remote credentials, and switches language', async () => {
-  const local = await runMenu(['6', '4', 'http://localhost/v1', 'local-model', '', '10', '2']);
+  const local = await runMenu(['6', '3', 'http://localhost/v1', '', 'local-model', '10', '2']);
   assert.deepEqual(local.action, ['check', '--working']);
   assert.deepEqual(local.saved, [
-    { KWCR_PROVIDER: 'openai', KWCR_BASE_URL: 'http://localhost/v1', KWCR_MODEL: 'local-model', KWCR_API_KEY: undefined },
+    { ...clearCustom, KWCR_PROVIDER: 'openai', KWCR_BASE_URL: 'http://localhost/v1', KWCR_MODEL: 'local-model', KWCR_API_KEY: undefined },
     { KWCR_LANG: 'en' },
   ]);
   assert(local.prompts.find(item => item.text.startsWith('API Key'))?.hidden);
-  assert.match(local.output, /OpenAI-compatible 自定义接入… +OpenAI \/ Ollama \/ OpenRouter/);
+  assert.match(local.output, /自定义接入（OpenAI-compatible） +OpenAI \/ Ollama \/ OpenRouter/);
   assert.match(local.output, /本地免密钥/);
   assert.match(local.output, /10\) 界面与输出语言 \/ Language +中文/);
   assert.match(local.output, /Language +English/);
   assert.equal(local.label, 'Review working tree');
-  const rejected = await runMenu(['6', '4', '', 'remote-model', '', 'q']);
+  const rejected = await runMenu(['6', '3', '', '', '\x1b', 'q']);
   assert.deepEqual(rejected.saved, []);
   assert.match(rejected.output, /请输入有效的 API Key/);
-  const invalid = await runMenu(['6', '4', 'http://gateway.example/v1', 'q']);
+  const invalid = await runMenu(['6', '3', 'http://gateway.example/v1', '\x1b', 'q']);
   assert.deepEqual(invalid.saved, []);
   assert.match(invalid.output, /Base URL 无效/);
-  const remote = await runMenu(['6', '4', '', 'remote-model', 'fixture-auth-value', '6', '\x1b', 'q']);
-  assert.deepEqual(remote.saved, [{ KWCR_PROVIDER: 'openai', KWCR_BASE_URL: 'https://api.openai.com/v1', KWCR_MODEL: 'remote-model', KWCR_API_KEY: 'fixture-auth-value' }]);
-  assert.match(remote.output, /✓ 自定义端点/);
+  const remote = await runMenu(['6', '3', '', 'fixture-auth-value', 'remote-model', '6', '\x1b', 'q']);
+  assert.deepEqual(remote.saved, [{ ...clearCustom, KWCR_PROVIDER: 'openai', KWCR_BASE_URL: 'https://api.openai.com/v1', KWCR_MODEL: 'remote-model', KWCR_API_KEY: 'fixture-auth-value' }]);
+  assert.match(remote.output, /✓ remote-model/);
   assert.doesNotMatch(remote.output, /fixture-auth-value/);
 });
 
 test('raw model menu switches back from keyless OpenAI-compatible and fits 80×24', async t => {
   enableTestColor(t);
   const signal = new AbortController().signal;
-  const keys = ['m', '\x1b[B\r', 's\x1b[A\x1b[D\x1bq'];
+  const keys = ['m', '1', '\x1b[B\r', 's\x1b[A\x1b[D\x1bq'];
   const frames: string[][] = [];
   let lastFrame = '';
   const saved: Record<string, string | undefined>[] = [];
@@ -535,24 +543,23 @@ test('raw model menu switches back from keyless OpenAI-compatible and fits 80×2
   assert.deepEqual(keys, []);
   assert.deepEqual(saved, [deepSeekModel('deepseek-v4-pro'), { KWCR_LANG: 'en' }]);
   assert.deepEqual(balances, [undefined]);
-  assert.equal(frames.length, 3);
-  assert.equal(frames[2].length, frames[0].length);
+  assert.equal(frames.length, 4);
+  assert.equal(frames[3].length, frames[0].length);
   assert(frames.every(lines => lines.length <= 24 && lines.every(line => displayWidth(line.replace(/\x1b\[[0-9;]+m/g, '')) < 80)));
-  for (const index of [0, 2]) {
+  for (const index of [0, 3]) {
     assert(frames[index].length >= 17 && frames[index].length <= 23);
     assert.match(frames[index].join('\n'),/设置/);
     assert.doesNotMatch(frames[index].join('\n'),/▌|Configure API key/);
   }
   assert.match(frames[0].join('\n'), /本地免密钥/);
-  assert.match(frames[1].join('\n'), /OpenAI-compatible 自定义接入…[^\n]*✓ 自定义端点/);
-  assert.match(frames[2].join('\n'), /模型已切换为 deepseek-v4-pro/);
+  assert.match(frames[1].join('\n'), /自定义接入（OpenAI-compatible）[^\n]*✓ local-model/);
+  assert.match(frames[3].join('\n'), /模型已切换为 deepseek-v4-pro/);
   assert.doesNotMatch(withoutLanguageHint(lastFrame), cjk);
   assert.match(lastFrame, /Set API key[\s\S]*deepseek-v4-pro[\s\S]*Bal ¥5\.00/);
 });
 
 test('Esc leaves manual inputs without warnings, saves or a review', async () => {
-  const paths = [['r'], ['k'], ['m', '3'], ['m', '4'], ['m', '4', ''], ['m', '4', '', 'remote-model'],
-    ['m', '4', 'http://localhost/v1', 'local-model'], ['1'], ['5', '4'], ['5', '1', '1'], ['5', '2', '1']];
+  const paths = [['r'], ['k'], ['1'], ['5', '4'], ['5', '1', '1'], ['5', '2', '1']];
   for (const lang of ['zh', 'en'] as const) {
     const config = { lang, apiKey: 'existing-value' };
     const home = (await runMenu(['q'], config)).output;
@@ -563,14 +570,14 @@ test('Esc leaves manual inputs without warnings, saves or a review', async () =>
       assert.match(result.prompts.at(-2)!.text, lang === 'en' ? /Esc Back/ : /Esc 返回/);
       assert(result.output.endsWith(home), result.output);
     }
-    assert.equal((await runMenu(['5', 'q'], config)).action, undefined);
+    assert.equal((await runMenu(['5', 'q', '\x1b', 'q'], config)).action, undefined);
     assert.deepEqual((await runMenu(['\x1b', '3'], config)).action, ['check', '--staged']);
   }
 });
 
 test('model, thinking and key actions save independent settings', async () => {
   for (const choice of ['6', 'm']) {
-    const result = await runMenu([choice, '2', 'q']);
+    const result = await runMenu([choice, '1', '2', 'q']);
     assert.deepEqual(result.saved, [deepSeekModel('deepseek-v4-pro')]);
     assert(result.prompts.every(item => !item.hidden));
     assert.match(result.output, /✓ 模型已切换为 deepseek-v4-pro/);
@@ -1850,5 +1857,60 @@ test('Never round a lower bound up or display a positive subtotal as zero.', () 
     assert(page.read(80,24).includes(amount));
     page.key(' ');
     assert(page.read(40,12).includes(amount));
+  }
+});
+
+test('saved custom key stays out of DeepSeek previews, progress, reports, SARIF and archives', t => {
+  const active = 'active-ds-key', retained = 'retained-custom-secret-val';
+  const config = loadConfig(join(temporary(t), '.kwcr.env'), {
+    DEEPSEEK_API_KEY: active, KWCR_CUSTOM_PROFILE: JSON.stringify({ provider: 'openai' }), KWCR_CUSTOM_API_KEY: retained,
+  });
+  const keys = configSecrets(config);
+  assert.deepEqual(keys, [active, retained]);
+  const text = active + ' ' + retained;
+  const result = reportFixture({ summary: text, findings: [{ ...credentialFinding(), title: text }] });
+  const view = summarizeDiff([{ path: retained + '.ts', status: 'checked', deleted: false, lines: [{ kind: '+', head: 1, text }] }]);
+  const screen = canvas(124, 41, false);
+  assert(previewFrame(view, active, 'en', screen, 41).join('').includes(retained));
+  const saved = saveReviewReport({ root: temporary(t), repoRoot: temporary(t), explicit: true, protectedDirs: [],
+    mode: 'staged', targetLabel: text, model: retained, elapsedMs: 0, result, apiKey: keys });
+  assert(!('skipped' in saved));
+  const progress: string[] = [];
+  const display = createProgress({ enabled: true, color: false, apiKey: keys,
+    stream: { isTTY: true, columns: 124, write: line => progress.push(line) } });
+  try {
+    display.update({ stage: 'shard', detail: { verifiedFindings: [{ title: text, path: retained, severity: 'P0', line: 1 }] } });
+  } finally { display.stop(); }
+  for (const output of [
+    previewFrame(view, keys, 'en', screen, 41).join('\n'), progress.join(''), formatReport(result, 0, false, keys),
+    formatReport(result, 0, true, keys), formatSarif(result, keys), JSON.stringify(displayReport(result, keys, 'en')),
+    formatSavedPath(text, keys, 'en', false, 80), saved.dir,
+    ...[saved.jsonPath, saved.markdownPath, saved.latestJsonPath, saved.latestMarkdownPath].map(path => readFileSync(path, 'utf8')),
+  ]) {
+    assert(!output.includes(retained) && !output.includes(active));
+    assert.match(output, /REDACTED/);
+  }
+});
+
+test('CLI redacts the saved key from disk and environment in JSON, trace and explain output', t => {
+  const retained = 'retained-custom-secret-val';
+  const path = retained + '.ts';
+  const repo = initializeFixture({ base: { [path]: 'export const a = 1;\n' }, head: { [path]: 'export const a = 2;\n' } });
+  t.after(repo.cleanup);
+  const response = { choices: [{ finish_reason: 'tool_calls', message: { reasoning_content: 'Fixture review', tool_calls: [
+    { id: 'fixture', type: 'function', function: { name: 'submit_review', arguments: JSON.stringify({ findings: [], summary: retained }) } },
+  ] } }] };
+  const mock = 'globalThis.fetch = async () => Response.json(' + JSON.stringify(response) + ');';
+  for (const fromFile of [true, false]) {
+    const home = temporary(t), trace = join(home, 'trace.jsonl');
+    const env = { ...fixtureEnvironment(home), DEEPSEEK_API_KEY: 'active-ds-key', KWCR_CUSTOM_API_KEY: fromFile ? undefined : retained };
+    if (fromFile) saveConfig({ KWCR_CUSTOM_PROFILE: JSON.stringify({ provider: 'anthropic' }), KWCR_CUSTOM_API_KEY: retained }, join(home, '.kwcr.env'));
+    const run = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(mock), bin, 'check',
+      '--staged', '--json', '--trace', trace, '--explain', '--no-save'], { cwd: repo.root, encoding: 'utf8', env });
+    assert.equal(run.status, 0, run.stderr);
+    for (const output of [run.stdout, run.stderr, readFileSync(trace, 'utf8')]) {
+      assert(!output.includes(retained));
+      assert.match(output, /REDACTED_SECRET/);
+    }
   }
 });

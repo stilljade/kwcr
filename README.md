@@ -60,14 +60,14 @@ export DEEPSEEK_API_KEY=YOUR_API_KEY
 kwcr check --staged --lang en
 ```
 
-Or run `npx @stilljade/kwcr check --staged --lang en` with the same key. npm ships a prebuilt `dist/`. Run `kwcr` or `npx @stilljade/kwcr` to select a repo, review working changes or configure DeepSeek or an OpenAI-compatible endpoint. `kwcr check` defaults to staged changes.
+Or run `npx @stilljade/kwcr check --staged --lang en` with the same key. npm ships a prebuilt `dist/`. Run `kwcr` or `npx @stilljade/kwcr` to select a repo, review working changes or configure DeepSeek, Anthropic or an OpenAI-compatible endpoint. `kwcr check` defaults to staged changes.
 
 On wide terminals, the dashboard shows five scopes across the top and colored addition and deletion bars under **Changed files**. Smaller windows use a compact layout.
 
 - **← →** or **↑ ↓** switches scopes. **Tab** lists all five choices — Branch, Working tree, Staged, Latest commit and Compare.
 - **Space** previews the changes. Use **↑ ↓** to select a file and **Enter** to expand or collapse its full diff. In the expanded view, **↑ ↓** scrolls and **← →** switches files. **Esc** goes back one level.
 - On the dashboard, press **Enter** to start the selected review. **Esc** stops a running review. Set `KWCR_NO_ANIMATION=1` to disable the startup animation.
-- Press **m** for the model, **t** for thinking effort, **r** to switch repositories or **s** for settings. In Branch, **b** cycles through available bases. **v** reopens the last result when available. **q** quits.
+- Press **m** for the model, **t** for thinking effort, **r** to switch repositories or **s** for settings. In Branch, **b** cycles through available bases. **v** reopens the last result when available. **q** quits from the dashboard.
 
 The interface, reports, help and most CLI and configuration messages default to Chinese. Press **l** to switch between English and Chinese immediately and save the choice. A shell setting for `KWCR_LANG` takes precedence. Some low-level Git, policy and conflicting-option errors remain in English.
 
@@ -76,6 +76,8 @@ Run `KWCR_LANG=en kwcr` to open the menu in English. For a single command, `--la
 ![Choose a review scope and model in the English interactive menu](docs/assets/kwcr-tui-menu-en.png)
 
 ### Providers
+
+In `kwcr`, press **m** to choose DeepSeek official or a custom Anthropic or OpenAI-compatible endpoint. KWCR automatically fetches `/v1/models` when supported. Type to filter the list or enter a model name manually. Reopen the active custom provider to set the primary model and optional fast and deep tiers. Switching to DeepSeek saves the custom settings and key for later reactivation.
 
 DeepSeek defaults to `deepseek-flash` at `https://api.deepseek.com/v1` with high-effort thinking. In a clean environment, choose **one** row. Both model and server must support tool calls.
 

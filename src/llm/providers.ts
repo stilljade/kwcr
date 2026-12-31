@@ -1,7 +1,67 @@
 import { z } from 'zod';
 import type { CanonicalMessage, ModelClient, StopReason, ToolDefinition } from '../types.js';
-import { applyBilling, chunks, emptyUsage, postWithRetry, sseEvents, streamAppender, isLoopbackEndpoint, safeEndpoint, type ClientConfig } from './deepseek.js';
+import { applyBilling, chunks, emptyUsage, postWithRetry, readJsonBody, sseEvents, streamAppender, isLoopbackEndpoint, safeEndpoint, type ClientConfig } from './deepseek.js';
 import { ModelError, createRateLimiter } from './errors.js';
+import { within } from '../review/protocol.js';
+import { displayText } from '../security/guard.js';
+
+export type ModelListResult =
+  | { ok: true; models: string[] }
+  | { ok: false; reason: 'auth' | 'unsupported' | 'network' | 'invalid'; status?: number };
+
+export const customModels = { openai: 'gpt-5', anthropic: 'claude-sonnet-4-5' };
+export const defaultUrls = {
+  openai: 'https://api.openai.com/v1', anthropic: 'https://api.anthropic.com/v1', deepseek: 'https://api.deepseek.com/v1',
+};
+export const validInput = (value: string) => Boolean(value) && !/[\s\p{Control}]/u.test(value) && !/^(['"]).*\1$/.test(value);
+
+export async function fetchModels(
+  config: Pick<ClientConfig, 'provider' | 'apiKey' | 'baseUrl' | 'fetchImpl'>, signal?: AbortSignal, timeoutMs = 5_000,
+): Promise<ModelListResult> {
+  const { provider = 'deepseek', fetchImpl = fetch } = config;
+  const apiKey = config.apiKey.trim();
+  const invalid = { ok: false, reason: 'invalid' } as const;
+  let endpoint: URL;
+  try { endpoint = safeEndpoint(config.baseUrl, defaultUrls[provider]); } catch { return invalid; }
+  const base = endpoint.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|messages|models)$/, '').replace(/\/+$/, '');
+  endpoint.pathname = (base || '/v1') + '/models';
+  const headers: Record<string, string> = { accept: 'application/json' };
+  if (provider === 'anthropic') {
+    headers['anthropic-version'] = '2023-06-01';
+    if (apiKey) headers['x-api-key'] = apiKey;
+  } else if (apiKey) headers.authorization = 'Bearer ' + apiKey;
+  const timeout = new AbortController();
+  const requestSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+  const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  try {
+    requestSignal.throwIfAborted();
+    const response = await within(fetchImpl(endpoint, { method: 'GET', redirect: 'error', signal: requestSignal, headers }), requestSignal);
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      const { status } = response;
+      const reason = [401, 403].includes(status) ? 'auth' : [404, 405, 501].includes(status) ? 'unsupported' : 'network';
+      return { ok: false, reason, status };
+    }
+    let body: unknown;
+    try { body = await readJsonBody(response, requestSignal, 1, 1_048_576); }
+    catch (error) {
+      if (requestSignal.aborted || error instanceof ModelError && error.message === 'Model stream interrupted') throw error;
+      return invalid;
+    }
+    const envelope = body as { data?: unknown; models?: unknown };
+    const items = Array.isArray(body) ? body : Array.isArray(envelope.data) ? envelope.data : envelope.models;
+    if (!Array.isArray(items)) return invalid;
+    const models = new Set<string>();
+    for (const item of items) {
+      const value = typeof item === 'string' ? item : item?.id ?? item?.name;
+      if (typeof value !== 'string') continue;
+      const id = value.trim();
+      if (validInput(id) && (!apiKey || !id.includes(apiKey)) && displayText(id, apiKey) === id) models.add(id);
+    }
+    return models.size ? { ok: true, models: [...models] } : invalid;
+  } catch { return { ok: false, reason: 'network' }; }
+  finally { clearTimeout(timer); }
+}
 
 const count = z.int().nonnegative();
 const openaiResponseSchema = z.object({
@@ -45,9 +105,9 @@ function openaiWire(message: CanonicalMessage) {
 
 export function openaiClient(config: ClientConfig): ModelClient {
   const limiter = createRateLimiter();
-  const fetchImpl = config.fetchImpl ?? fetch, model = config.model ?? 'gpt-5';
+  const fetchImpl = config.fetchImpl ?? fetch, model = config.model ?? customModels.openai;
   const timeoutMs = config.timeoutMs, maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
-  const endpoint = safeEndpoint(config.baseUrl, 'https://api.openai.com/v1');
+  const endpoint = safeEndpoint(config.baseUrl, defaultUrls.openai);
   const apiKey = config.apiKey.trim();
   if ((!apiKey && !isLoopbackEndpoint(endpoint)) || !model.trim()) throw new Error('Missing API key or model');
   const headers = { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) };
@@ -221,9 +281,9 @@ function anthropicWire(messages: readonly CanonicalMessage[], tools: readonly To
 
 export function anthropicClient(config: ClientConfig): ModelClient {
   const limiter = createRateLimiter();
-  const fetchImpl = config.fetchImpl ?? fetch, model = config.model ?? 'claude-sonnet-4-5';
+  const fetchImpl = config.fetchImpl ?? fetch, model = config.model ?? customModels.anthropic;
   const timeoutMs = config.timeoutMs, maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
-  const endpoint = safeEndpoint(config.baseUrl, 'https://api.anthropic.com/v1');
+  const endpoint = safeEndpoint(config.baseUrl, defaultUrls.anthropic);
   const apiKey = config.apiKey.trim();
   if ((!apiKey && !isLoopbackEndpoint(endpoint)) || !model.trim()) throw new Error('Missing API key or model');
   const headers = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', ...(apiKey ? { 'x-api-key': apiKey } : {}) };

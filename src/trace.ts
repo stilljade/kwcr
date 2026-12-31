@@ -2,7 +2,7 @@ import { closeSync, constants, lstatSync, openSync, realpathSync, writeSync } fr
 import { hasLink } from './security/paths.js';
 import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import type { Language, ReviewEvent } from './types.js';
-import { redactPayload } from './security/guard.js';
+import { redactPayload, type SecretInput } from './security/guard.js';
 import { createScreen, decodeKey } from './terminal.js';
 import { canvas, createPager, wrapCols, clipCols, displayText, displayWidth, palette, useColor } from './ui.js';
 
@@ -41,7 +41,7 @@ const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏', clearLine = '\r\x1b[2K';
 
 export function createProgress(options: {
   stream?: { write(s: string): unknown; isTTY?: boolean; columns?: number };
-  session?: { label: string; model: string; effort: string }; enabled?: boolean; now?: () => number; color?: boolean; intervalMs?: number; lang?: Language; apiKey?: string;
+  session?: { label: string; model: string; effort: string }; enabled?: boolean; now?: () => number; color?: boolean; intervalMs?: number; lang?: Language; apiKey?: SecretInput;
 } = {}) {
   const { stream = process.stderr, enabled = process.env.TERM !== 'dumb', apiKey = '',
     now = Date.now, color = useColor(stream), intervalMs = 100, lang = 'zh' } = options;

@@ -60,14 +60,14 @@ export DEEPSEEK_API_KEY=YOUR_API_KEY
 kwcr check --staged --lang en
 ```
 
-也可用同一密钥运行 `npx @stilljade/kwcr check --staged --lang en`，无需全局安装。npm 包内含预编译的 `dist/`。运行 `kwcr` 或 `npx @stilljade/kwcr` 可选择仓库、审查工作区、配置 DeepSeek 或 OpenAI 兼容端点。`kwcr check` 默认审查暂存区。
+也可用同一密钥运行 `npx @stilljade/kwcr check --staged --lang en`，无需全局安装。npm 包内含预编译的 `dist/`。运行 `kwcr` 或 `npx @stilljade/kwcr` 可选择仓库、审查工作区、配置 DeepSeek、Anthropic 或 OpenAI 兼容端点。`kwcr check` 默认审查暂存区。
 
 宽屏首页顶部显示五种审查范围，下方的**变更文件预览**用彩色条形图显示各文件的增删行数。窗口较小时，首页会自动精简布局。
 
 - 按 **← →** 或 **↑ ↓** 切换范围。按 **Tab** 打开范围列表，可选当前分支、工作区、暂存区、最近提交和自选对比。
 - 按 **Space** 预览变更，按 **↑ ↓** 选择文件，按 **Enter** 展开或收起完整差异。展开后用 **↑ ↓** 滚动、**← →** 切换文件，按 **Esc** 逐层返回。
 - 回到首页按 **Enter** 开始审查，审查中按 **Esc** 停止。设置 `KWCR_NO_ANIMATION=1` 可关闭启动动画。
-- 按 **m** 选模型、**t** 调整思考深度、**r** 换仓库、**s** 打开设置。当前分支有多个基线时按 **b** 切换。有上次结果时按 **v** 重看，按 **q** 退出。
+- 按 **m** 选模型、**t** 调整思考深度、**r** 换仓库、**s** 打开设置。当前分支有多个基线时按 **b** 切换。有上次结果时按 **v** 重看，在首页按 **q** 退出。
 
 交互界面、报告、帮助和主要的命令行及配置提示默认使用中文。按 **l** 可即时切换中英文并保存，终端环境变量 `KWCR_LANG` 优先于已保存的选择。部分底层 Git、策略和参数冲突报错仍使用英文。
 
@@ -76,6 +76,8 @@ kwcr check --staged --lang en
 ![在中文交互菜单中选择审查范围和模型](docs/assets/kwcr-tui-menu-zh.png)
 
 ### 模型配置
+
+在 `kwcr` 中按 **m**，可选择 DeepSeek 官方服务，或自定义 Anthropic、OpenAI 兼容端点。若端点支持 `/v1/models`，KWCR 会自动获取模型列表，可直接键入筛选，也可手动输入模型名。再次打开当前自定义接入，可设置主模型并按需启用轻审、深审两档。切回 DeepSeek 时会保存自定义配置和密钥，方便下次启用。
 
 默认使用 DeepSeek 的 `deepseek-flash` 和 `https://api.deepseek.com/v1`，思考强度为 `high`。请在干净环境中选一行配置，模型和服务端均须支持工具调用。
 
