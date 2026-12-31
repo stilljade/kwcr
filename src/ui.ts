@@ -233,7 +233,7 @@ function localizeBalance(text: string, lang: Language) {
 }
 
 type HeaderConfig = Thinking & Pick<ClientConfig, 'apiKey' | 'model' | 'provider' | 'baseUrl'> & {
-  lang?: Language; routing?: ModelRouting; savedCustom?: { apiKey?: string };
+  lang?: Language; routing?: ModelRouting; savedCustom?: object; savedDeepSeek?: object;
 };
 export function formatModelBadge(config: Pick<HeaderConfig, 'provider' | 'model' | 'routing'>, lang: Language = 'zh') {
   const tiers = 1 + Number(!!config.routing?.fast) + Number(!!config.routing?.deep);
@@ -242,7 +242,7 @@ export function formatModelBadge(config: Pick<HeaderConfig, 'provider' | 'model'
   const model = config.model ?? customModels[config.provider];
   return (config.provider === 'anthropic' ? 'Anthropic' : 'OpenAI') + ' · ' + model + suffix;
 }
-export function displaySetting(text: string, config: Pick<HeaderConfig, 'apiKey' | 'savedCustom'>) {
+export function displaySetting(text: string, config: Pick<HeaderConfig, 'apiKey' | 'savedCustom' | 'savedDeepSeek'>) {
   return displayText(text, configSecrets(config));
 }
 export function account(config: HeaderConfig, balance?: BalanceInfo, width = 66) {

@@ -77,7 +77,9 @@ Run `KWCR_LANG=en kwcr` to open the menu in English. For a single command, `--la
 
 ### Providers
 
-In `kwcr`, press **m** to choose DeepSeek official or a custom Anthropic or OpenAI-compatible endpoint. KWCR automatically fetches `/v1/models` when supported. Type to filter the list or enter a model name manually. Reopen the active custom provider to set the primary model and optional fast and deep tiers. Switching to DeepSeek saves the custom settings and key for later reactivation.
+Press **m** in `kwcr` and open the active provider. DeepSeek official, Anthropic and OpenAI-compatible all show **Primary model (standard) → Fast tier → Deep tier**. Each active row shows `model · effort`. Select a model, then confirm its thinking effort to save both together. **Esc** cancels without saving. Custom endpoints offer a searchable `/v1/models` list and manual entry.
+
+Switching between DeepSeek and a custom provider preserves their models and tiers. **Activate saved config** returns to the home screen. **Manage models & tiers…** activates DeepSeek and opens its panel.
 
 DeepSeek defaults to `deepseek-flash` at `https://api.deepseek.com/v1` with high-effort thinking. In a clean environment, choose **one** row. Both model and server must support tool calls.
 
@@ -107,9 +109,21 @@ KWCR_PROVIDER=openai KWCR_BASE_URL=http://localhost:YOUR_PORT/v1 KWCR_MODEL=YOUR
 
 #### Optional deterministic tiered routing
 
-For one DeepSeek model, select **m → DeepSeek official → Auto effort tiers by risk → Use recommended**. This sets `DEEPSEEK_THINKING=enabled`, `DEEPSEEK_FAST_EFFORT=low`, `DEEPSEEK_REASONING_EFFORT=high` and `DEEPSEEK_DEEP_EFFORT=max`. Screening and low-risk changes use `low`, routine reviews use `high`, and high-risk changes or P0 re-reviews use `max`. Lane 2 light shards always run with thinking off.
+For a single DeepSeek model, choose **m → DeepSeek official → Enable recommended tiers (low / high / max)**. This enables thinking and uses the primary model at `low` for screening, `high` for standard reviews and `max` for high-risk changes or P0 re-reviews. Lane 2 light shards keep thinking off.
 
-Both native tier keys accept `low`, `high` or `max`. Only `DEEPSEEK_FAST_EFFORT` also accepts `off`. Disable either tier to use the primary effort for that review tier, or disable both to restore fixed effort. Custom providers ignore both keys. Switching providers in the menu preserves each profile. Explicit `KWCR_FAST_EFFORT` and `KWCR_DEEP_EFFORT` take precedence over their native counterparts.
+To use a different model for high-risk reviews, edit **Deep tier** or set the following values in `~/.kwcr.env`.
+
+```dotenv
+DEEPSEEK_THINKING=enabled
+DEEPSEEK_MODEL=deepseek-flash
+DEEPSEEK_REASONING_EFFORT=high
+DEEPSEEK_FAST_MODEL=deepseek-flash
+DEEPSEEK_FAST_EFFORT=low
+DEEPSEEK_DEEP_MODEL=deepseek-v4-pro
+DEEPSEEK_DEEP_EFFORT=max
+```
+
+Omit either tier model to follow the primary model. Both DeepSeek tier efforts accept `low`, `high` or `max`. Only `DEEPSEEK_FAST_EFFORT` also accepts `off`. **Disable tier** clears that tier’s model and effort. **Reset to single model** clears both optional tiers. Custom providers ignore all four `DEEPSEEK_FAST_*` and `DEEPSEEK_DEEP_*` settings. Explicit `KWCR_FAST_*` and `KWCR_DEEP_*` values override the corresponding DeepSeek settings individually.
 
 When configured, KWCR routes deterministically by existing risk signals in [routing.ts](src/review/routing.ts) and keeps one model across `explore`, `close`, `force` and `repair` within each loop to preserve the KV-cache prefix.
 

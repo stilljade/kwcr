@@ -1,9 +1,9 @@
-import { allowsKeyless, configLanguage, loadConfig, saveConfig, settingsFromValues, type SavedCustomProfile } from './config.js';
+import { allowsKeyless, configLanguage, loadConfig, saveConfig, settingsFromValues, type SavedCustomProfile, type SavedDeepSeekProfile } from './config.js';
 import { browse, previewFrame, type Preview } from './report.js';
 import type { Effort, Language } from './types.js';
 import { fetchBalance, isLoopbackEndpoint, safeEndpoint, type BalanceInfo } from './llm/deepseek.js';
 import { customModels, defaultUrls, fetchModels, validInput, type ModelListResult } from './llm/providers.js';
-import { configSecrets } from './security/guard.js';
+import { configSecrets, profileKey, retainKey } from './security/guard.js';
 import { git } from './repo/git.js';
 import {
   createPrompt, createScreen, decodeKey, menuKey, pickRaw as pickTerminal,
@@ -64,13 +64,12 @@ const menus = {
 };
 const models = ['deepseek-flash', 'deepseek-v4-pro'];
 type Protocol = SavedCustomProfile['provider'];
-const clearTiers = { KWCR_FAST_MODEL: undefined, KWCR_FAST_EFFORT: undefined, KWCR_DEEP_MODEL: undefined, KWCR_DEEP_EFFORT: undefined };
-const activeProfile = ({ provider, model, apiKey, baseUrl, thinking, effort, routing }: Settings): SavedCustomProfile | undefined =>
-  provider && provider !== 'deepseek' ? {
-    provider, model, apiKey: apiKey || undefined, baseUrl, thinking, effort, fastModel: routing?.fast?.model,
-    fastEffort: routing?.fast?.thinking === false ? 'off' : routing?.fast?.effort,
-    deepModel: routing?.deep?.model, deepEffort: routing?.deep?.effort,
-  } : undefined;
+const profileOf = ({ model, thinking, effort, routing }: Settings): SavedDeepSeekProfile => ({
+  model, thinking, effort, fastModel: routing?.fast?.model,
+  fastEffort: routing?.fast?.thinking === false ? 'off' : routing?.fast?.effort,
+  deepModel: routing?.deep?.model, deepEffort: routing?.deep?.effort,
+});
+const thinkingValue = (on?: boolean) => on === undefined ? undefined : on ? 'enabled' : 'disabled';
 const marked = (notes: string[], active: number) => notes.map((note, i) => i === active ? note ? `✓ ${note}` : '✓' : note);
 export async function selectAction(config: Settings, ask: Prompt, save: typeof saveConfig, options: MenuOptions = {}): Promise<string[] | undefined> {
   const { probe = probeRepo, signal, reload, write = () => {}, columns = 80, rows = 40, color = false } = options;
@@ -93,22 +92,31 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     save(values);
     config = reload?.() ?? { ...config, ...settings };
   };
-  let deepSeekDefaults: Partial<Settings> = isDeepSeek(config) ? config : { apiKey: '', thinking: true, effort: undefined };
+  let deepSeekDefaults = isDeepSeek(config) ? config : undefined;
   const saveModel = (model: string) => {
     const switching = !isDeepSeek(config);
-    const source = switching ? deepSeekDefaults : config;
+    const saved = config.savedDeepSeek;
+    const source = switching ? deepSeekDefaults ?? settingsFromValues({
+      DEEPSEEK_MODEL: model, DEEPSEEK_THINKING: thinkingValue(saved?.thinking), DEEPSEEK_REASONING_EFFORT: saved?.effort,
+      DEEPSEEK_FAST_MODEL: saved?.fastModel, DEEPSEEK_FAST_EFFORT: saved?.fastEffort,
+      DEEPSEEK_DEEP_MODEL: saved?.deepModel, DEEPSEEK_DEEP_EFFORT: saved?.deepEffort,
+    }) : config;
     const routing = source.routing && { ...source.routing, standard: { ...source.routing.standard, model } };
+    const savedCustom = config.provider && config.provider !== 'deepseek'
+      ? retainKey({ ...profileOf(config), provider: config.provider, baseUrl: config.baseUrl }, config.apiKey) : config.savedCustom;
     update({ KWCR_PROVIDER: undefined, KWCR_BASE_URL: undefined, KWCR_MODEL: undefined, KWCR_API_KEY: undefined, DEEPSEEK_MODEL: model },
-      switching ? { ...deepSeekDefaults, lang: config.lang, provider: undefined, routing, baseUrl: deepSeekDefaults.baseUrl, savedCustom: activeProfile(config), model } : { model, routing });
+      { ...source, lang: config.lang, provider: undefined, routing, baseUrl: source.baseUrl, savedCustom, savedDeepSeek: undefined, model });
     if (switching) balance = undefined;
     notify(t('✓ 模型已切换为 ', '✓ Switched model to ') + (config.model ?? models[0]));
   };
-  const saveThinking = (depth: Preset) => {
+  const saveThinking = (depth: Preset, model?: string) => {
     const prefix = isDeepSeek(config) ? 'DEEPSEEK' : 'KWCR';
     const values: Record<string, string> = { [prefix + '_THINKING']: depth === 'off' ? 'disabled' : 'enabled' };
+    if (model) values[prefix + '_MODEL'] = model;
     if (depth !== 'off') values[prefix + '_REASONING_EFFORT'] = depth;
-    const standard = { model: config.model, thinking: depth !== 'off', effort: depth === 'off' ? config.effort : depth };
+    const standard = { model: model ?? config.model, thinking: depth !== 'off', effort: depth === 'off' ? config.effort : depth };
     update(values, { ...standard, ...(config.routing && { routing: { ...config.routing, standard } }) });
+    if (model) return notify(t('✓ 主模型已更新 · ', '✓ Primary model updated · ') + model + ' · ' + depth);
     notify(t('✓ 思考深度已切换为 ', '✓ Thinking effort: ') + formatThinking(config, config.lang));
   };
   const switchLanguage = () => {
@@ -183,7 +191,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
         const start = window?.start ?? 0, end = window?.end ?? items.length;
         const compact = panel && w < 58 && (size?.rows ?? rows) <= 15;
         const room = compact ? 0 : (size?.rows ?? rows) - (end - start + 3 + Number(!!status));
-        const lines = [p.brand('◈ ') + p.bold(fit(view.title))];
+        const lines = [p.brand(panel ? '◆ ' : '◈ ') + p.bold(fit(view.title))];
         if (compact && status) lines.push(paintStatus(fit(status)));
         if (room >= 2) lines.push('');
         const focus = lines.length + index - start;
@@ -282,80 +290,15 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     const candidates = await probeBases(root, target.name, signal, target.ref).catch(() => []);
     if (!signal?.aborted) return compare(root, target.ref, t('分支 ', 'branch ') + target.name, candidates);
   };
-  const tierTitle = () => t('按任务风险自动分档', 'Auto effort tiers by risk');
-  const tierState = () => {
-    const { fast, deep } = config.routing ?? {};
-    const std = activeThinking(config);
-    return { std, count: 1 + Number(!!fast) + Number(!!deep),
-      fast: fast && (fast.thinking === false ? 'off' : fast.effort ?? std), deep: deep && (deep.effort ?? std) };
-  };
-  const manageDeepSeekTiers = async () => {
-    while (!signal?.aborted && isDeepSeek(config)) {
-      const { fast, std, deep, count } = tierState();
-      const recommended = fast === 'low' && std === 'high' && deep === 'max';
-      const index = await pickPanel(() => {
-        const fallback = t(`跟随主档（${std}）`, `Uses primary (${std})`);
-        const items = [
-          t('启用推荐分档（low / high / max）', 'Use recommended (low / high / max)'),
-          t('轻审思考深度（fast · 筛查/低风险）', 'Fast effort (screening / low-risk)'),
-          t('主审思考深度（standard · 常规）', 'Primary effort (standard)'),
-          t('深审思考深度（deep · 高风险/P0）', 'Deep effort (high-risk / P0)'),
-        ];
-        const notes = [recommended ? t('✓ 已启用', '✓ Active') : t('低风险 low · 常规 high · 高危 max', 'Low-risk low · Std high · High-risk max'),
-          fast ?? fallback, std, deep ?? fallback];
-        if (count > 1) {
-          items.push(t('关闭自动分档（固定单档）', 'Disable auto tiers (fixed effort)'));
-          notes.push(t(`当前 ${count} 档路由`, `${count} tiers active`));
-        }
-        return { title: tierTitle(), items, notes };
-      });
-      status = undefined;
-      if (index === undefined) return;
-      if (index === 0) {
-        const values = { DEEPSEEK_THINKING: 'enabled', DEEPSEEK_REASONING_EFFORT: 'high',
-          DEEPSEEK_FAST_EFFORT: 'low', DEEPSEEK_DEEP_EFFORT: 'max' };
-        const { thinking, effort, routing } = settingsFromValues({ ...values, DEEPSEEK_MODEL: config.model });
-        update(values, { thinking, effort, routing });
-        notify(t('✓ 已启用自动分档 · low / high / max', '✓ Auto tiers enabled · low / high / max'));
-      } else if (index === 4) {
-        update({ DEEPSEEK_FAST_EFFORT: undefined, DEEPSEEK_DEEP_EFFORT: undefined }, { routing: undefined });
-        notify(t('✓ 已关闭自动分档', '✓ Auto tiers disabled'));
-      } else if (index === 2) {
-        const depth = await pickThinking(() => t('主审 · 思考深度', 'Primary · Thinking effort'));
-        if (depth !== undefined) saveThinking(depth);
-      } else {
-        const role = index === 1 ? 'fast' : 'deep';
-        const current = role === 'fast' ? fast : deep;
-        const depths: Preset[] = role === 'fast' ? ['low', 'off', 'high', 'max'] : ['max', 'high', 'low'];
-        const active = current ? depths.indexOf(current) : -1;
-        const choice = await pickPanel(() => {
-          const items: string[] = [...depths];
-          if (current) items.push(t('关闭此档（跟随主档）', 'Disable tier (use primary)'));
-          return { title: role + t(' · 思考深度', ' · Thinking effort'), items,
-            notes: marked(items.map((_, i) => i ? '' : t('推荐', 'Recommended')), active) };
-        }, Math.max(0, active));
-        if (choice === undefined) continue;
-        const chosen = depths[choice];
-        const standard = { model: config.model, thinking: config.thinking !== false, effort: config.effort };
-        const routing = { ...config.routing, standard };
-        if (chosen) routing[role] = chosen === 'off' ? { thinking: false } : { thinking: true, effort: chosen };
-        else delete routing[role];
-        update({ [role === 'fast' ? 'DEEPSEEK_FAST_EFFORT' : 'DEEPSEEK_DEEP_EFFORT']: chosen },
-          { routing: routing.fast || routing.deep ? routing : undefined });
-      }
-    }
-  };
   const selectModel = async () => {
     const official = () => t('DeepSeek 官方', 'DeepSeek official');
     const label = (protocol: Protocol) => protocol === 'openai' ? 'OpenAI-compatible' : 'Anthropic';
     const host = (protocol: Protocol, baseUrl?: string) => {
       try { return safeEndpoint(baseUrl, defaultUrls[protocol]).host; } catch { return t('端点无效', 'Invalid endpoint'); }
     };
-    const tierCount = (profile: SavedCustomProfile) =>
-      1 + Number(!!(profile.fastModel || profile.fastEffort)) + Number(!!(profile.deepModel || profile.deepEffort));
-    const summary = (profile: SavedCustomProfile) => {
-      const count = tierCount(profile);
-      return (profile.model ?? customModels[profile.provider]) + (count > 1 ? t(` · ${count}档`, ` · ${count} tiers`) : '');
+    const summary = (profile: SavedDeepSeekProfile, fallback = models[0]) => {
+      const count = 1 + Number(!!(profile.fastModel || profile.fastEffort)) + Number(!!(profile.deepModel || profile.deepEffort));
+      return (profile.model ?? fallback) + (count > 1 ? t(` · ${count}档`, ` · ${count} tiers`) : '');
     };
     const manual = async () => {
       const name = (await ask(t('Model（必填，Esc 返回）', 'Model (required, Esc Back)'))).trim();
@@ -391,11 +334,34 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       return cache.get(key);
     };
     type Role = 'standard' | 'fast' | 'deep';
-    const pickCustomModel = async (cfg: Settings, role: Role, setup = false): Promise<string | undefined> => {
+    const roleModels = (cfg: Settings, role: Role) => {
       const { fast, deep } = cfg.routing ?? {};
-      const roles = { standard: cfg.model, fast: fast && (fast.model ?? cfg.model), deep: deep && (deep.model ?? cfg.model) };
-      const disable = role !== 'standard' && !!cfg.routing?.[role];
-      const title = t('选择模型', 'Select model') + ' · ' + role;
+      const standard = cfg.model ?? (cfg.provider && cfg.provider !== 'deepseek' ? undefined : models[0]);
+      const roles = { standard, fast: fast && (fast.model ?? standard), deep: deep && (deep.model ?? standard) };
+      const note = (name: string) => {
+        const labels = (Object.keys(roles) as Role[]).filter(r => roles[r] === name);
+        return (labels.includes(role) ? t('✓ 当前 ', '✓ Current ') : '') + labels.join(' · ');
+      };
+      return { current: roles[role], local: Object.values(roles).filter((name): name is string => !!name),
+        disable: role !== 'standard' && !!cfg.routing?.[role], note };
+    };
+    const disableTier = () => t('关闭此档（跟随主模型）', 'Disable tier (use primary)');
+    const manualLabel = () => t('手动输入模型名…', 'Enter model name manually…');
+    const modelTitle = (role: Role) => t('选择模型', 'Select model') + ' · ' + role;
+    const pickDeepSeekModel = async (cfg: Settings, role: Role) => {
+      const { current, local, disable, note } = roleModels(cfg, role);
+      const all = [...new Set([...models, ...local])];
+      if (disable) all.unshift('');
+      const index = await pickPanel(() => {
+        const defaults = [t('推荐 · 快速经济', 'Recommended · Fast, low cost'), t('旗舰深度推理', 'Advanced reasoning')];
+        return { title: modelTitle(role), items: [...all.map(name => name || disableTier()), manualLabel()],
+          notes: all.map(name => note(name) || defaults[models.indexOf(name)] || '') };
+      }, current ? all.indexOf(current) : 0);
+      if (index !== undefined) return all[index] ?? manual();
+    };
+    const pickCustomModel = async (cfg: Settings, role: Role, setup = false): Promise<string | undefined> => {
+      const { current, local, disable, note } = roleModels(cfg, role);
+      const title = modelTitle(role);
       let result = await load(cfg);
       if (setup && (!result?.ok || !result.models.length)) return manual();
       for (;;) {
@@ -405,26 +371,23 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
           invalid: t('模型列表无效', 'Invalid model list'),
           network: t('无法获取模型列表', 'Cannot fetch models'),
         }[result.reason];
-        const local = Object.values(roles).filter((name): name is string => !!name);
         const all = [...new Set([...(result?.ok ? result.models : []), ...local])];
         let query = '', cursor = 0, count = 0, page = 1;
         const choices: { name: string; note?: string; value?: string; refresh?: boolean }[] = [];
         const filter = () => {
           const match = query.toLowerCase();
           choices.length = 0;
-          if (!query && disable) choices.push({ name: t('关闭此档（跟随主模型）', 'Disable tier (use primary)'), value: '' });
+          if (!query && disable) choices.push({ name: disableTier(), value: '' });
           count = 0;
           for (const name of all) {
             if (!name.toLowerCase().includes(match)) continue;
             count++;
-            const labels = (Object.keys(roles) as Role[]).filter(r => roles[r] === name);
-            const current = labels.includes(role) ? t('✓ 当前 ', '✓ Current ') : '';
-            choices.push({ name, note: current + labels.join(' · '), value: name });
+            choices.push({ name, note: note(name), value: name });
           }
           if (!count && validInput(query)) choices.push({ name: t(`使用 "${query}"`, `Use "${query}"`), value: query });
-          choices.push({ name: t('手动输入模型名…', 'Enter model name manually…') });
+          choices.push({ name: manualLabel() });
           if (options.loadModels) choices.push({ name: t('↻ 刷新模型列表', '↻ Refresh model list'), refresh: true });
-          cursor = !query && roles[role] ? Math.max(0, choices.findIndex(item => item.value === roles[role])) : 0;
+          cursor = !query && current ? Math.max(0, choices.findIndex(item => item.value === current)) : 0;
         };
         filter();
         const names = choices.map(item => item.name);
@@ -457,7 +420,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
               const height = size?.rows ?? rows;
               const { w, p, finish, apart } = canvas(size?.columns ?? columns, height, color, 'reader');
               const total = `(${count}/${all.length})`;
-              const lines = [p.brand('◈ ') + p.bold(title), apart(clipCols(t('筛选: ', 'Filter: ') + fit(query), w - total.length - 1), total)];
+              const lines = [p.brand('◆ ') + p.bold(title), apart(clipCols(t('筛选: ', 'Filter: ') + fit(query), w - total.length - 1), total)];
               if (hint) lines.push(p.warn(hint));
               if (status) lines.push(paintStatus(fit(status)));
               page = Math.max(1, height - lines.length - 2);
@@ -481,143 +444,149 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
         }
       }
     };
-    const activate = (profile: SavedCustomProfile, restore: boolean) => {
-      const { provider, baseUrl, model, apiKey, thinking, effort, fastModel, fastEffort, deepModel, deepEffort } = profile;
+    const activate = (profile: SavedCustomProfile, restore: boolean, apiKey = profileKey(profile)) => {
+      const { provider, baseUrl, model, thinking, effort, fastModel, fastEffort, deepModel, deepEffort } = profile;
       if (isDeepSeek(config)) deepSeekDefaults = config;
       const values = {
         KWCR_PROVIDER: provider, KWCR_BASE_URL: baseUrl, KWCR_MODEL: model, KWCR_API_KEY: apiKey || undefined,
         KWCR_FAST_MODEL: fastModel, KWCR_FAST_EFFORT: fastEffort, KWCR_DEEP_MODEL: deepModel, KWCR_DEEP_EFFORT: deepEffort,
         KWCR_CUSTOM_PROFILE: undefined, KWCR_CUSTOM_API_KEY: undefined,
-        ...(restore && { KWCR_THINKING: thinking === undefined ? undefined : thinking ? 'enabled' : 'disabled', KWCR_REASONING_EFFORT: effort }),
+        ...(restore && { KWCR_THINKING: thinkingValue(thinking), KWCR_REASONING_EFFORT: effort }),
       };
       const next = settingsFromValues(values);
-      update(values, { ...next, lang: config.lang, routing: next.routing, savedCustom: undefined });
+      const savedDeepSeek = deepSeekDefaults ? retainKey(profileOf(deepSeekDefaults), deepSeekDefaults.apiKey) : config.savedDeepSeek;
+      update(values, { ...next, lang: config.lang, routing: next.routing, savedCustom: undefined, savedDeepSeek });
       balance = undefined;
       const name = label(provider);
       notify(restore ? t(`✓ 已切回 ${name} · ${config.model}`, `✓ Switched back to ${name} · ${config.model}`)
         : t(`✓ ${name} 配置已保存`, `✓ ${name} settings saved`));
     };
-    const manage = async (protocol: Protocol, title: string) => {
-      const disabled = t('未启用（跟随主模型）', 'Off · uses primary');
+    const manageProvider = async (target: 'deepseek' | Protocol, title: () => string) => {
+      const native = target === 'deepseek', prefix = native ? 'DEEPSEEK' : 'KWCR';
       const roles = ['standard', 'fast', 'deep'] as const;
-      const off = t('已关闭', 'disabled');
-      while (!signal?.aborted && config.provider === protocol) {
+      while (!signal?.aborted && (config.provider ?? 'deepseek') === target) {
         const { fast, deep } = config.routing ?? {};
-        const model = config.model ?? customModels[protocol];
+        const model = config.model ?? (native ? models[0] : customModels[target]);
         const count = 1 + Number(!!fast) + Number(!!deep);
-        const items = [t('主模型（standard）', 'Primary model (standard)'), t('轻审模型（fast · 筛查/低风险）', 'Fast tier (screening / low-risk)'),
-          t('深审模型（deep · 高风险/P0）', 'Deep tier (high-risk / P0)'), t('端点与密钥', 'Endpoint & API key')];
-        if (count > 1) items.push(t('恢复单模型模式（清空分档）', 'Reset to single model (clear tiers)'));
-        const index = await pick(items, title, { meta: () => [`${model} · ${activeThinking(config)}`,
-          fast ? `${fast.model ?? model} · ${fast.thinking === false ? 'off' : fast.effort ?? 'low'}` : disabled,
-          deep ? `${deep.model ?? model} · ${deep.effort ?? 'high'}` : disabled,
-          host(protocol, config.baseUrl) + ' · ' + keySummary(), t(`当前 ${count} 档路由`, `${count} tiers active`)] });
+        const fastEff = fast?.thinking === false ? 'off' : fast?.effort ?? 'low';
+        const deepEff = deep?.effort ?? config.effort ?? 'high';
+        const index = await pickPanel(() => {
+          const disabled = t('未启用（跟随主模型）', 'Off · uses primary');
+          const items = [t('主模型（standard）', 'Primary model (standard)'), t('轻审模型（fast · 筛查/低风险）', 'Fast tier (screening / low-risk)'),
+            t('深审模型（deep · 高风险/P0）', 'Deep tier (high-risk / P0)')];
+          const notes = [`${model} · ${activeThinking(config)}`, fast ? `${fast.model ?? model} · ${fastEff}` : disabled,
+            deep ? `${deep.model ?? model} · ${deepEff}` : disabled];
+          if (!native) {
+            items.push(t('端点与密钥', 'Endpoint & API key'));
+            notes.push(host(target, config.baseUrl) + ' · ' + keySummary());
+          }
+          if (count > 1) {
+            items.push(t('恢复单模型模式（清空分档）', 'Reset to single model (clear tiers)'));
+            notes.push(t(`当前 ${count} 档路由`, `${count} tiers active`));
+          } else if (native) {
+            items.push(t('一键启用推荐分档（low / high / max）', 'Enable recommended tiers (low / high / max)'));
+            notes.push(t('低风险 low · 常规 high · 高危 max', 'Low-risk low · Std high · High-risk max'));
+          }
+          return { title: title(), items, notes };
+        });
         status = undefined;
         if (index === undefined) return;
-        if (index === 3) {
-          const next = await endpoint(protocol, config);
+        if (index === 3 && !native) {
+          const next = await endpoint(target, config);
           if (!next) continue;
           update({ KWCR_BASE_URL: next.baseUrl, ...(next.apiKey !== config.apiKey && { KWCR_API_KEY: next.apiKey }) }, next);
           cache.clear();
           notify(t('✓ 端点与密钥已更新', '✓ Endpoint and API key updated'));
-        } else if (index === 4) {
-          update(clearTiers, { routing: undefined });
-          notify(t('✓ 已恢复单模型模式', '✓ Single model restored'));
+        } else if (index >= 3) {
+          if (count > 1) {
+            update({ [prefix + '_FAST_MODEL']: undefined, [prefix + '_FAST_EFFORT']: undefined,
+              [prefix + '_DEEP_MODEL']: undefined, [prefix + '_DEEP_EFFORT']: undefined }, { routing: undefined });
+            notify(t('✓ 已恢复单模型模式', '✓ Single model restored'));
+          } else {
+            const values = { DEEPSEEK_THINKING: 'enabled', DEEPSEEK_REASONING_EFFORT: 'high', DEEPSEEK_FAST_MODEL: undefined,
+              DEEPSEEK_FAST_EFFORT: 'low', DEEPSEEK_DEEP_MODEL: undefined, DEEPSEEK_DEEP_EFFORT: 'max' };
+            const { thinking, effort, routing } = settingsFromValues({ ...values, DEEPSEEK_MODEL: config.model });
+            update(values, { thinking, effort, routing });
+            notify(t('✓ 已启用推荐分档 · low / high / max', '✓ Recommended tiers enabled · low / high / max'));
+          }
         } else {
           const role = roles[index];
-          const chosen = await pickCustomModel(config, role);
+          const chosen = await (native ? pickDeepSeekModel : pickCustomModel)(config, role);
           if (chosen === undefined) continue;
+          const depthTitle = () => role + t(' · 思考深度', ' · Thinking effort');
           if (role === 'standard') {
-            const effort = await pickThinking(() => role + t(' · 思考深度', ' · Thinking effort'));
-            if (effort === undefined) continue;
-            const thinking = effort !== 'off';
-            const standard = { model: chosen, thinking, effort: effort === 'off' ? config.effort : effort };
-            update({ KWCR_MODEL: chosen, KWCR_THINKING: thinking ? 'enabled' : 'disabled',
-              ...(thinking && { KWCR_REASONING_EFFORT: effort }) },
-              { ...standard, ...(config.routing?.standard && { routing: { ...config.routing, standard } }) });
-            notify(t('✓ 主模型已更新 · ', '✓ Primary model updated · ') + chosen + ' · ' + effort);
+            const effort = await pickThinking(depthTitle);
+            if (effort !== undefined) saveThinking(effort, chosen);
             continue;
           }
-          const efforts: Preset[] = role === 'fast' ? ['off', 'low', 'medium', 'high', 'max'] : ['high', 'max', 'medium', 'low'];
           let effort: Preset | undefined;
           if (chosen) {
-            const tier = config.routing?.[role];
-            const active = tier ? efforts.indexOf(tier.thinking === false ? 'off' : tier.effort ?? (role === 'fast' ? 'low' : 'high')) : -1;
-            const choice = await pick(efforts, role + t(' · 思考深度', ' · Thinking effort'), {
-              initial: Math.max(0, active),
-              meta: () => marked(efforts.map((_, i) => i === 0 ? t('推荐', 'Recommended') : ''), active),
-            });
+            const efforts: Preset[] = role === 'fast'
+              ? native ? ['low', 'off', 'high', 'max'] : ['off', 'low', 'medium', 'high', 'max']
+              : native ? ['max', 'high', 'low'] : ['high', 'max', 'medium', 'low'];
+            const active = config.routing?.[role] ? efforts.indexOf(role === 'fast' ? fastEff : deepEff) : -1;
+            const choice = await pickPanel(() => ({ title: depthTitle(), items: efforts,
+              notes: marked(efforts.map((_, i) => i === 0 ? t('推荐', 'Recommended') : ''), active) }), Math.max(0, active));
             if (choice === undefined) continue;
             effort = efforts[choice];
           }
-          const prefix = 'KWCR_' + role.toUpperCase();
-          const routing = { ...config.routing, [role]: chosen ? {
-            model: chosen, thinking: effort !== 'off', effort: effort === 'off' ? undefined : effort,
-          } : undefined };
-          update({ [prefix + '_MODEL']: chosen || undefined, [prefix + '_EFFORT']: effort },
+          const key = prefix + '_' + role.toUpperCase();
+          const standard = { model: config.model, thinking: config.thinking !== false, effort: config.effort };
+          const routing = { standard, ...config.routing };
+          if (chosen) routing[role] = effort === 'off' ? { model: chosen, thinking: false } : { model: chosen, thinking: true, effort };
+          else delete routing[role];
+          update({ [key + '_MODEL']: chosen || undefined, [key + '_EFFORT']: effort },
             { routing: routing.fast || routing.deep ? routing : undefined });
-          notify(`✓ ${role} · ${chosen || off}`);
+          notify(`✓ ${role} · ${chosen || t('已关闭', 'disabled')}`);
         }
       }
     };
     const customNote = (protocol: Protocol) => {
-      const active = activeProfile(config), saved = config.savedCustom;
-      if (active?.provider === protocol) return '✓ ' + summary(active);
-      if (saved?.provider === protocol) return t('已保存 · ', 'Saved · ') + (saved.model ?? customModels[protocol]);
+      const saved = config.savedCustom;
+      if (config.provider === protocol) return '✓ ' + summary(profileOf(config), customModels[protocol]);
+      if (saved?.provider === protocol) return t('已保存 · ', 'Saved · ') + summary(saved, customModels[protocol]);
       return protocol === 'anthropic' ? 'Anthropic Messages API' : 'OpenAI / Ollama / OpenRouter';
     };
     while (!signal?.aborted) {
+      const native = config.savedDeepSeek ?? (deepSeekDefaults && profileOf(deepSeekDefaults));
       const index = await pickPanel(() => {
-        const { count } = tierState();
-        const suffix = count > 1 ? t(` · ${count}档`, ` · ${count} tiers`) : '';
-        const note = isDeepSeek(config) ? '✓ ' + (config.model ?? models[0]) + suffix : models.join(' / ');
+        const note = isDeepSeek(config) ? '✓ ' + summary(profileOf(config))
+          : native ? t('已保存 · ', 'Saved · ') + summary(native) : models.join(' / ');
         return { title: menu()[5], items: [official(), t('自定义接入（Anthropic）', 'Custom · Anthropic'),
           t('自定义接入（OpenAI-compatible）', 'Custom · OpenAI-compatible')], notes: [note, customNote('anthropic'), customNote('openai')] };
       }, isDeepSeek(config) ? 0 : config.provider === 'anthropic' ? 1 : 2);
       status = undefined;
       if (index === undefined) return;
       if (index === 0) {
-        while (!signal?.aborted) {
-          const current = models.indexOf(config.model ?? models[0]);
-          const choice = await pickPanel(() => {
-            const items = [...models, t('其他 DeepSeek 模型名…', 'Other DeepSeek model…')];
-            const notes = marked([t('推荐 · 快速经济', 'Recommended · Fast, low cost'), t('旗舰深度推理', 'Advanced reasoning'), ''],
-              isDeepSeek(config) ? current < 0 ? 2 : current : -1);
-            if (isDeepSeek(config)) {
-              const { fast, std, deep, count } = tierState();
-              items.push(tierTitle());
-              notes.push(count > 1 ? `${fast ?? std} / ${std} / ${deep ?? std}` : t(`关闭 · 固定 ${std}`, `Off · fixed ${std}`));
-            }
-            return { title: official(), items, notes };
-          });
-          status = undefined;
-          if (choice === undefined) break;
-          if (choice === 3) { await manageDeepSeekTiers(); continue; }
-          const model = models[choice] ?? await manual();
-          if (!model) continue;
-          saveModel(model);
+        if (!isDeepSeek(config)) {
+          const choice = await pickPanel(() => ({ title: official(), items: [
+            native ? t('启用已保存配置', 'Activate saved config') : t('启用 DeepSeek 官方', 'Activate DeepSeek official'),
+            t('管理模型与分档…', 'Manage models & tiers…')], notes: [summary(native ?? {})] }));
+          if (choice === undefined) continue;
+          saveModel(native?.model ?? models[0]);
           balance = await options.loadBalance?.(config);
-          return;
+          if (choice === 0) return;
         }
+        await manageProvider('deepseek', official);
         continue;
       }
       const protocol = index === 1 ? 'anthropic' : 'openai';
-      const title = t('自定义接入 · ', 'Custom · ') + label(protocol);
+      const title = () => t('自定义接入 · ', 'Custom · ') + label(protocol);
       if (config.provider === protocol) {
-        await manage(protocol, title);
+        await manageProvider(protocol, title);
         continue;
       }
       const saved = config.savedCustom;
       if (saved?.provider === protocol) {
-        const choice = await pick([t('启用已保存配置', 'Activate saved config'), t('重新配置端点与密钥…', 'Reconfigure endpoint & key…')],
-          title, { meta: () => [summary(saved), host(protocol, saved.baseUrl)] });
+        const choice = await pickPanel(() => ({ title: title(), items: [t('启用已保存配置', 'Activate saved config'),
+          t('重新配置端点与密钥…', 'Reconfigure endpoint & key…')], notes: [summary(saved, customModels[protocol]), host(protocol, saved.baseUrl)] }));
         if (choice === undefined) continue;
         if (choice === 0) return activate(saved, true);
       }
       const next = await endpoint(protocol);
       if (!next) continue;
       const model = await pickCustomModel(next, 'standard', true);
-      if (model) return activate({ ...next, model }, false);
+      if (model) return activate({ ...next, model }, false, next.apiKey);
     }
   };
   const thinkingChoices = () => {

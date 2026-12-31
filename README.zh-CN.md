@@ -77,7 +77,9 @@ kwcr check --staged --lang en
 
 ### 模型配置
 
-在 `kwcr` 中按 **m**，可选择 DeepSeek 官方服务，或自定义 Anthropic、OpenAI 兼容端点。若端点支持 `/v1/models`，KWCR 会自动获取模型列表，可直接键入筛选，也可手动输入模型名。再次打开当前自定义接入，可设置主模型并按需启用轻审、深审两档。切回 DeepSeek 时会保存自定义配置和密钥，方便下次启用。
+在 `kwcr` 中按 **m**，打开当前接入。DeepSeek 官方、Anthropic 和 OpenAI 兼容接入都按**主模型（standard）→ 轻审模型（fast）→ 深审模型（deep）**排列，已启用的档位显示「模型 · 思考深度」。先选模型，再确认思考深度，两项一次保存。任一步按 **Esc** 取消均不写入。自定义接入支持从 `/v1/models` 列表筛选，也可手动输入模型名。
+
+在 DeepSeek 与自定义接入之间切换时，双方的模型与分档都会保留。选择「启用已保存配置」可直接返回首页，选择「管理模型与分档…」可启用 DeepSeek 并进入管理面板。
 
 默认使用 DeepSeek 的 `deepseek-flash` 和 `https://api.deepseek.com/v1`，思考强度为 `high`。请在干净环境中选一行配置，模型和服务端均须支持工具调用。
 
@@ -107,9 +109,21 @@ KWCR_PROVIDER=openai KWCR_BASE_URL=http://localhost:YOUR_PORT/v1 KWCR_MODEL=YOUR
 
 #### 可选确定性三档路由
 
-单个 DeepSeek 模型也能自动分档。在 **m → DeepSeek 官方 → 按任务风险自动分档 → 启用推荐分档** 中，一次设置 `DEEPSEEK_THINKING=enabled`、`DEEPSEEK_FAST_EFFORT=low`、`DEEPSEEK_REASONING_EFFORT=high` 和 `DEEPSEEK_DEEP_EFFORT=max`。初筛和低风险变更用 `low`，常规审查用 `high`，高危变更和 P0 复审用 `max`。车道 2 的轻审分片仍关闭思考。
+使用同一个 DeepSeek 模型时，选择 **m → DeepSeek 官方 → 一键启用推荐分档（low / high / max）**。这会开启思考，初筛和低风险变更用 `low`，常规审查用 `high`，高危变更和 P0 复审用 `max`。车道 2 的轻审分片仍关闭思考。
 
-两个官方分档键均可选 `low`、`high`、`max`，仅 `DEEPSEEK_FAST_EFFORT` 还可选 `off`。关闭某一档后，该档审查跟随主档，关闭两档则恢复固定深度。自定义接入忽略这两个键，菜单切换保留双方配置。显式设置的 `KWCR_FAST_EFFORT` 和 `KWCR_DEEP_EFFORT` 分别优先于对应的官方档位。
+如果只想让高风险审查使用另一款模型，可编辑「深审模型」，或在 `~/.kwcr.env` 中配置如下。
+
+```dotenv
+DEEPSEEK_THINKING=enabled
+DEEPSEEK_MODEL=deepseek-flash
+DEEPSEEK_REASONING_EFFORT=high
+DEEPSEEK_FAST_MODEL=deepseek-flash
+DEEPSEEK_FAST_EFFORT=low
+DEEPSEEK_DEEP_MODEL=deepseek-v4-pro
+DEEPSEEK_DEEP_EFFORT=max
+```
+
+省略某档的模型名时，该档沿用主模型。两个 DeepSeek 分档的思考深度均可选 `low`、`high`、`max`，仅 `DEEPSEEK_FAST_EFFORT` 还可选 `off`。「关闭此档」清除该档的模型和深度，「恢复单模型模式」同时清除轻审和深审两档。自定义接入忽略 `DEEPSEEK_FAST_*` 和 `DEEPSEEK_DEEP_*` 四项设置。显式设置的 `KWCR_FAST_*` 和 `KWCR_DEEP_*` 逐项优先于对应的 DeepSeek 设置。
 
 配置后，KWCR 会按 [routing.ts](src/review/routing.ts) 中的确定性风险信号自动分档，并在单个循环的 `explore`、`close`、`force`、`repair` 全程锁定同一模型以保住 KV-Cache 前缀。
 

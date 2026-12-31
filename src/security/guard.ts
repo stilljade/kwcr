@@ -92,8 +92,19 @@ export function redactText(text: string): string {
 
 export type SecretInput = string | readonly string[];
 export const toSecrets = (input: SecretInput) => typeof input === 'string' ? [input] : input;
-export function configSecrets({ apiKey, savedCustom }: { apiKey: string; savedCustom?: { apiKey?: string } }) {
-  return savedCustom?.apiKey ? [apiKey, savedCustom.apiKey] : [apiKey];
+const profileKeys = new WeakMap<object, string>();
+export function retainKey<T extends object>(profile: T, key?: string): T {
+  if (key) profileKeys.set(profile, key);
+  return profile;
+}
+export const profileKey = (profile: object) => profileKeys.get(profile);
+export function configSecrets({ apiKey, savedCustom, savedDeepSeek }: { apiKey: string; savedCustom?: object; savedDeepSeek?: object }) {
+  const keys = [apiKey];
+  for (const profile of [savedCustom, savedDeepSeek]) {
+    const key = profile && profileKey(profile);
+    if (key) keys.push(key);
+  }
+  return keys;
 }
 
 export function redactPayload<T>(value: T, known: SecretInput = [], clean = false): T {

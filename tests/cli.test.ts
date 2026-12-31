@@ -327,7 +327,7 @@ test('English settings localize model and thinking menus, credentials, input err
   const onboard = await runEnglish(['bad key', 'sample-auth-value', 'q'], englishRepo, '');
   assert.deepEqual(onboard.prompts.map(p => Boolean(p.hidden)), [true, true, false]);
   assert.doesNotMatch(onboard.output, /sample-auth-value/);
-  const result = await runEnglish(['6', '1', '3', 'another-model', '7', '4', '9', 'new-fixture-value', '8', join(temporary(t), 'missing'), 'q']);
+  const result = await runEnglish(['6', '1', '1', '4', 'another-model', '1', '\x1b', '\x1b', '7', '4', '9', 'new-fixture-value', '8', join(temporary(t), 'missing'), 'q']);
   assert.match(result.output, /another-model/);
   assert.match(result.output, /Thinking effort +off/);
   assert.match(result.output, /API key updated[\s\S]*No Git repository found/);
@@ -514,16 +514,39 @@ test('numbered model menu configures a local endpoint, requires remote credentia
   assert.doesNotMatch(remote.output, /fixture-auth-value/);
 });
 
+test('first DeepSeek activation offers a default or management and discards cancelled model edits', async () => {
+  const start = { provider: 'openai', apiKey: '', baseUrl: 'http://localhost', lang: 'en' } as const;
+  const esc = '\x1b';
+  for (const option of ['1', '2']) {
+    const steps = option === '1' ? [] : ['1', '3', 'another-model', esc, '2', esc, '3', '2', esc, esc, esc];
+    const result = await runMenu(['m', '1', esc, '1', option, ...steps, 'q'], start);
+    assert.match(result.output, /deepseek-flash \/ deepseek-v4-pro[\s\S]*Activate DeepSeek official[\s\S]*Manage models & tiers…/);
+    assert.equal(result.output.includes('Primary model (standard)'), option === '2');
+    assert.deepEqual(result.saved, [deepSeekModel('deepseek-flash')]);
+  }
+});
+
+test('DeepSeek model picker deduplicates configured names and defaults to the active model and effort', async () => {
+  const esc = '\x1b';
+  const result = await runMenu(['m', '1', '3', '', '', esc, esc, 'q'], {
+    ...englishConfig, routing: { fast: { model: 'deepseek-chat', thinking: false },
+      deep: { model: 'another-model', thinking: true, effort: 'low' } },
+  });
+  assert.match(result.output, /Select model · deep[\s\S]*1\) Disable tier[\s\S]*2\) deepseek-flash +Recommended[\s\S]*3\) deepseek-v4-pro +Advanced reasoning/);
+  assert.match(result.output, /4\) deepseek-chat +standard · fast[\s\S]*5\) another-model +✓ Current deep[\s\S]*6\) Enter model name manually/);
+  assert.deepEqual(result.saved, [{ DEEPSEEK_DEEP_MODEL: 'another-model', DEEPSEEK_DEEP_EFFORT: 'low' }]);
+});
+
 test('raw model menu switches back from keyless OpenAI-compatible and fits 80×24', async t => {
   enableTestColor(t);
   const signal = new AbortController().signal;
-  const keys = ['m', '1', '\x1b[B\r', 's\x1b[A\x1b[D\x1bq'];
+  const keys = ['m', '1', '\r', 's\x1b[A\x1b[D\x1bq'];
   const frames: string[][] = [];
   let lastFrame = '';
   const saved: Record<string, string | undefined>[] = [];
   const balances: (string | undefined)[] = [];
-  const action = await selectAction({ apiKey: '', provider: 'openai', baseUrl: 'http://127.0.0.1/v1', model: 'local-model' },
-    async () => assert.fail('unexpected prompt'), values => saved.push(values), {
+  const action = await selectAction({ apiKey: '', provider: 'openai', baseUrl: 'http://127.0.0.1/v1', model: 'local-model',
+    savedDeepSeek: { model: 'deepseek-v4-pro' } }, async () => assert.fail('unexpected prompt'), values => saved.push(values), {
       repo: englishRepo, columns: 80, rows: 24, color: true,
       async loadBalance(config) { balances.push(config.provider); return { text: '¥5.00', tone: 'ok' }; },
       pick(items, title, frame) {
@@ -577,10 +600,10 @@ test('Esc leaves manual inputs without warnings, saves or a review', async () =>
 
 test('model, thinking and key actions save independent settings', async () => {
   for (const choice of ['6', 'm']) {
-    const result = await runMenu([choice, '1', '2', 'q']);
-    assert.deepEqual(result.saved, [deepSeekModel('deepseek-v4-pro')]);
+    const result = await runMenu([choice, '1', '1', '2', '1', '\x1b', '\x1b', 'q']);
+    assert.deepEqual(result.saved, [{ DEEPSEEK_MODEL: 'deepseek-v4-pro', DEEPSEEK_THINKING: 'enabled', DEEPSEEK_REASONING_EFFORT: 'high' }]);
     assert(result.prompts.every(item => !item.hidden));
-    assert.match(result.output, /✓ 模型已切换为 deepseek-v4-pro/);
+    assert.match(result.output, /✓ 主模型已更新 · deepseek-v4-pro · high/);
   }
   for (const choice of ['7', 't']) {
     const result = await runMenu([choice, '2', 'q']);

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { retainKey } from './security/guard.js';
 import { randomBytes } from 'node:crypto';
 import {
   constants, closeSync, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync,
@@ -15,7 +16,8 @@ const noFollow = isWin ? 0 : (constants.O_NOFOLLOW ?? 0);
 const nonBlock = isWin ? 0 : (constants.O_NONBLOCK ?? 0);
 const configKeys = [
   'DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'DEEPSEEK_BASE_URL', 'DEEPSEEK_THINKING',
-  'DEEPSEEK_REASONING_EFFORT', 'DEEPSEEK_FAST_EFFORT', 'DEEPSEEK_DEEP_EFFORT', 'DEEPSEEK_PRICES',
+  'DEEPSEEK_REASONING_EFFORT', 'DEEPSEEK_FAST_MODEL', 'DEEPSEEK_FAST_EFFORT',
+  'DEEPSEEK_DEEP_MODEL', 'DEEPSEEK_DEEP_EFFORT', 'DEEPSEEK_PRICES',
   'KWCR_PROVIDER', 'KWCR_API_KEY', 'KWCR_MODEL', 'KWCR_BASE_URL', 'KWCR_THINKING', 'KWCR_REASONING_EFFORT',
   'KWCR_FAST_MODEL', 'KWCR_FAST_EFFORT', 'KWCR_DEEP_MODEL', 'KWCR_DEEP_EFFORT',
   'KWCR_CUSTOM_PROFILE', 'KWCR_CUSTOM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'KWCR_LANG',
@@ -96,9 +98,10 @@ const customProfile = z.strictObject({
   fastModel: modelName.optional(), fastEffort: effortSchema.or(z.literal('off')).optional(),
   deepModel: modelName.optional(), deepEffort: effortSchema.optional(),
 });
-export type SavedCustomProfile = z.infer<typeof customProfile> & { apiKey?: string };
+export type SavedCustomProfile = z.infer<typeof customProfile>;
+export type SavedDeepSeekProfile = Omit<SavedCustomProfile, 'provider' | 'baseUrl'>;
 
-function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint: boolean, locale = get('KWCR_LANG')): ClientConfig & { lang: Language; routing?: ModelRouting; savedCustom?: SavedCustomProfile } {
+function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint: boolean, locale = get('KWCR_LANG')): ClientConfig & { lang: Language; routing?: ModelRouting; savedCustom?: SavedCustomProfile; savedDeepSeek?: SavedDeepSeekProfile } {
   const lang = get('KWCR_LANG') ?? 'zh';
   const invalid = (key: ConfigKey) => new Error(locale === 'en' ? `Invalid ${key}.` : `${key} 无效。`);
   if (lang !== 'zh' && lang !== 'en') throw invalid('KWCR_LANG');
@@ -108,8 +111,7 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
     try {
       savedCustom = customProfile.parse(JSON.parse(profile));
       if (validateEndpoint && savedCustom.baseUrl) safeEndpoint(savedCustom.baseUrl);
-      const key = get('KWCR_CUSTOM_API_KEY');
-      if (key) savedCustom.apiKey = key;
+      retainKey(savedCustom, get('KWCR_CUSTOM_API_KEY'));
     } catch { throw invalid('KWCR_CUSTOM_PROFILE'); }
   }
   const rawProvider = get('KWCR_PROVIDER');
@@ -117,19 +119,31 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
     throw invalid('KWCR_PROVIDER');
   }
   const provider: ProviderName = rawProvider ?? 'deepseek';
-  const thinking = get('KWCR_THINKING') ?? get('DEEPSEEK_THINKING');
+  const dsThinking = get('DEEPSEEK_THINKING');
+  const thinking = get('KWCR_THINKING') ?? dsThinking;
   const readEffort = (key: ConfigKey): Effort | undefined => {
     const value = get(key);
     if (value === undefined || value === 'low' || value === 'high' || value === 'max'
         || (value === 'medium' && !key.startsWith('DEEPSEEK_'))) return value;
     throw invalid(key);
   };
-  const effort = readEffort('KWCR_REASONING_EFFORT') ?? readEffort('DEEPSEEK_REASONING_EFFORT');
-  const fastModel = get('KWCR_FAST_MODEL'), deepModel = get('KWCR_DEEP_MODEL');
+  const readModel = (key: 'DEEPSEEK_FAST_MODEL' | 'DEEPSEEK_DEEP_MODEL') => {
+    const value = get(key);
+    if (value !== undefined && !validInput(value)) throw invalid(key);
+    return value;
+  };
   const readFast = (key: 'DEEPSEEK_FAST_EFFORT' | 'KWCR_FAST_EFFORT') => get(key) === 'off' ? 'off' : readEffort(key);
-  const dsFastEffort = readFast('DEEPSEEK_FAST_EFFORT'), dsDeepEffort = readEffort('DEEPSEEK_DEEP_EFFORT');
-  const fastEffort = readFast('KWCR_FAST_EFFORT') ?? (provider === 'deepseek' ? dsFastEffort : undefined);
-  const deepEffort = readEffort('KWCR_DEEP_EFFORT') ?? (provider === 'deepseek' ? dsDeepEffort : undefined);
+  const native: SavedDeepSeekProfile = {
+    model: get('DEEPSEEK_MODEL'), thinking: dsThinking === undefined ? undefined : dsThinking !== 'disabled',
+    effort: readEffort('DEEPSEEK_REASONING_EFFORT'),
+    fastModel: readModel('DEEPSEEK_FAST_MODEL'), fastEffort: readFast('DEEPSEEK_FAST_EFFORT'),
+    deepModel: readModel('DEEPSEEK_DEEP_MODEL'), deepEffort: readEffort('DEEPSEEK_DEEP_EFFORT'),
+  };
+  const active = provider === 'deepseek' ? native : undefined;
+  const effort = readEffort('KWCR_REASONING_EFFORT') ?? native.effort;
+  const fastModel = get('KWCR_FAST_MODEL') ?? active?.fastModel, deepModel = get('KWCR_DEEP_MODEL') ?? active?.deepModel;
+  const fastEffort = readFast('KWCR_FAST_EFFORT') ?? active?.fastEffort;
+  const deepEffort = readEffort('KWCR_DEEP_EFFORT') ?? active?.deepEffort;
   const rawPrices = get('DEEPSEEK_PRICES');
   if (thinking !== undefined && thinking !== 'enabled' && thinking !== 'disabled') {
     throw invalid(get('KWCR_THINKING') !== undefined ? 'KWCR_THINKING' : 'DEEPSEEK_THINKING');
@@ -160,6 +174,8 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
   }
   return {
     ...(savedCustom && { savedCustom }),
+    ...(!active && Object.values(native).some(value => value !== undefined)
+      && { savedDeepSeek: retainKey(native, get('DEEPSEEK_API_KEY')) }),
     ...(routing.standard && { routing }),
     ...(rawProvider ? { provider } : {}),
     lang, apiKey: get('KWCR_API_KEY') ?? (official ? get(vendorKeys[provider]) : undefined) ?? '', model, baseUrl, thinking: thinking !== 'disabled', effort, prices,

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { configSecrets } from '../src/security/guard.js';
 import { runKey } from '../src/checkpoint.js';
 import { checkpointModel, loadConfig, saveConfig } from '../src/config.js';
 import { cycleThinking, selectAction } from '../src/interactive.js';
@@ -431,9 +432,11 @@ test('switching to DeepSeek isolates saved profiles, checkpoints and credentials
     assert.equal(active.provider, undefined);
     assert.equal(active.routing, undefined);
     assert.equal(active.effort, 'low');
-    assert.equal(savedCustom?.apiKey, apiKey);
+    assert(savedCustom && !('apiKey' in savedCustom));
+    assert(!JSON.stringify(savedCustom).includes(apiKey));
+    assert.deepEqual(configSecrets(reload()), [vendor, apiKey]);
     assert.equal(checkpointModel(reload()), checkpointModel(clean));
-    assert.equal(loadConfig(path, { KWCR_CUSTOM_API_KEY: vendor }).savedCustom?.apiKey, vendor);
+    assert.deepEqual(configSecrets(loadConfig(path, { KWCR_CUSTOM_API_KEY: vendor })), [vendor, vendor]);
     await menu('m', provider === 'openai' ? '3' : '2', '1', 'q');
     assert.deepEqual(reload(), original);
     assert.equal(checkpointModel(reload()), checkpointModel(original));
@@ -445,7 +448,7 @@ test('switching to DeepSeek isolates saved profiles, checkpoints and credentials
     assert.deepEqual(reload(), original);
     save({ KWCR_API_KEY: undefined, KWCR_CUSTOM_API_KEY: vendor });
     save({ KWCR_PROVIDER: undefined, KWCR_BASE_URL: undefined, KWCR_MODEL: undefined, DEEPSEEK_MODEL: 'deepseek-flash' });
-    assert.equal(reload().savedCustom?.apiKey, undefined);
+    assert.deepEqual(configSecrets(reload()), [vendor]);
   }
 });
 
@@ -482,26 +485,59 @@ test('legacy custom fields cannot prevent a clean DeepSeek switch', t => {
   assert.deepEqual(config.savedCustom, { provider: 'anthropic', deepModel: 'valid' });
 });
 
+test('DeepSeek mixed models are validated, routed and checkpointed independently of custom profiles', t => {
+  const root = mkdtempSync(join(tmpdir(), 'kwcr-mixed-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, 'settings'), read = (env = {}) => loadConfig(path, env);
+  const flash = 'deepseek-flash', pro = 'deepseek-v4-pro', key = randomUUID();
+  saveConfig({ DEEPSEEK_API_KEY: key }, path);
+  assert.equal(read({ KWCR_PROVIDER: 'openai' }).savedDeepSeek, undefined);
+  assert.equal(read({ KWCR_PROVIDER: 'openai', DEEPSEEK_THINKING: 'disabled' }).savedDeepSeek?.thinking, false);
+  saveConfig({ DEEPSEEK_MODEL: flash, DEEPSEEK_THINKING: 'enabled', DEEPSEEK_REASONING_EFFORT: 'high',
+    DEEPSEEK_FAST_MODEL: flash, DEEPSEEK_FAST_EFFORT: 'low', DEEPSEEK_DEEP_MODEL: pro, DEEPSEEK_DEEP_EFFORT: 'max' }, path);
+  const config = read();
+  assert.deepEqual(config.routing, { fast: { model: flash, thinking: true, effort: 'low' },
+    standard: { model: flash, thinking: true, effort: 'high' }, deep: { model: pro, thinking: true, effort: 'max' } });
+  assert.deepEqual([tail, source, sql].map(f => selectReviewRoute([f], config).override),
+    [config.routing?.fast, config.routing?.standard, config.routing?.deep]);
+  for (const KWCR_PROVIDER of ['openai', 'anthropic']) {
+    const custom = read({ KWCR_PROVIDER });
+    assert.equal(custom.routing, undefined);
+    assert.deepEqual(custom.savedDeepSeek, { model: flash, thinking: true, effort: 'high',
+      fastModel: flash, fastEffort: 'low', deepModel: pro, deepEffort: 'max' });
+    assert(!('apiKey' in custom.savedDeepSeek!) && !JSON.stringify(custom.savedDeepSeek).includes(key));
+    for (const role of ['fast', 'deep'] as const) {
+      const field = 'DEEPSEEK_' + role.toUpperCase() + '_MODEL', generic = field.replace('DEEPSEEK', 'KWCR');
+      assert.throws(() => read({ KWCR_PROVIDER, [field]: 'bad name', [generic]: 'primary' }), new RegExp(field));
+      assert.throws(() => saveConfig({ [field]: 'bad name' }, path), new RegExp(field));
+      assert.equal(read({ [generic]: 'override' }).routing?.[role]?.model, 'override');
+      assert.notEqual(checkpointModel(config), checkpointModel(read({ [field]: 'changed' })));
+      assert.equal(checkpointModel(custom), checkpointModel(read({ KWCR_PROVIDER, [field]: 'changed' })));
+    }
+  }
+});
+
 test('native DeepSeek tiers validate even when shadowed, route by risk and survive custom profile switches', async t => {
   const root = mkdtempSync(join(tmpdir(), 'kwcr-native-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const provider of ['openai', 'anthropic']) {
     const path = join(root, provider), read = (env = {}) => loadConfig(path, env);
     const save = (values: Parameters<typeof saveConfig>[0]) => saveConfig(values, path);
-    const native = { DEEPSEEK_MODEL: 'deepseek-flash', DEEPSEEK_REASONING_EFFORT: 'high',
+    const native = { DEEPSEEK_MODEL: 'deepseek-v4-pro', DEEPSEEK_FAST_MODEL: 'deepseek-flash', DEEPSEEK_DEEP_MODEL: 'deepseek-v4-pro', DEEPSEEK_REASONING_EFFORT: 'high',
       DEEPSEEK_FAST_EFFORT: 'low', DEEPSEEK_DEEP_EFFORT: 'max', DEEPSEEK_API_KEY: randomUUID() };
     const original = checkpointModel(read());
     save(native);
     const config = read();
     assert.notEqual(checkpointModel(config), original);
-    assert.deepEqual(config.routing, { fast: { thinking: true, effort: 'low' }, deep: { thinking: true, effort: 'max' },
-      standard: { model: 'deepseek-flash', thinking: true, effort: 'high' } });
+    assert.deepEqual(config.routing, { fast: { model: 'deepseek-flash', thinking: true, effort: 'low' },
+      deep: { model: 'deepseek-v4-pro', thinking: true, effort: 'max' },
+      standard: { model: 'deepseek-v4-pro', thinking: true, effort: 'high' } });
     assert.deepEqual(routeForTriage(config.routing), config.routing.fast);
-    assert.deepEqual(routeForLightShard(config.routing), { thinking: false });
+    assert.deepEqual(routeForLightShard(config.routing), { model: 'deepseek-flash', thinking: false });
     assert.deepEqual([tail, source, lock, sql, file('src/pay.ts', 'payment()'), file('src/user.ts', 'jwt.verify()'),
       file('src/store.ts', 'ALTER TABLE orders')].map(f => selectReviewRoute([f], config).override?.effort),
     ['low', 'high', 'max', 'max', 'max', 'max', 'max']);
-    assert.deepEqual(read({ DEEPSEEK_FAST_EFFORT: 'off' }).routing?.fast, { thinking: false });
+    assert.deepEqual(read({ DEEPSEEK_FAST_EFFORT: 'off' }).routing?.fast, { model: 'deepseek-flash', thinking: false });
     for (const key of ['DEEPSEEK_FAST_EFFORT', 'DEEPSEEK_DEEP_EFFORT']) {
       assert.notEqual(checkpointModel(config), checkpointModel(read({ [key]: 'high' })));
       assert.throws(() => read({ [key]: 'medium', KWCR_PROVIDER: provider, KWCR_FAST_EFFORT: 'off', KWCR_DEEP_EFFORT: 'high' }), new RegExp(key));
