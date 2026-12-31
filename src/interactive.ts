@@ -71,7 +71,7 @@ const activeProfile = ({ provider, model, apiKey, baseUrl, thinking, effort, rou
     fastEffort: routing?.fast?.thinking === false ? 'off' : routing?.fast?.effort,
     deepModel: routing?.deep?.model, deepEffort: routing?.deep?.effort,
   } : undefined;
-const marked = (notes: string[], active: number) => notes.map((note, i) => i === active ? `✓ ${note}` : note);
+const marked = (notes: string[], active: number) => notes.map((note, i) => i === active ? note ? `✓ ${note}` : '✓' : note);
 export async function selectAction(config: Settings, ask: Prompt, save: typeof saveConfig, options: MenuOptions = {}): Promise<string[] | undefined> {
   const { probe = probeRepo, signal, reload, write = () => {}, columns = 80, rows = 40, color = false } = options;
   const style = palette(color);
@@ -429,7 +429,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
         const items = [t('主模型（standard）', 'Primary model (standard)'), t('轻审模型（fast · 筛查/低风险）', 'Fast tier (screening / low-risk)'),
           t('深审模型（deep · 高风险/P0）', 'Deep tier (high-risk / P0)'), t('端点与密钥', 'Endpoint & API key')];
         if (count > 1) items.push(t('恢复单模型模式（清空分档）', 'Reset to single model (clear tiers)'));
-        const index = await pick(items, title, { meta: () => [model,
+        const index = await pick(items, title, { meta: () => [`${model} · ${activeThinking(config)}`,
           fast ? `${fast.model ?? model} · ${fast.thinking === false ? 'off' : fast.effort ?? 'low'}` : disabled,
           deep ? `${deep.model ?? model} · ${deep.effort ?? 'high'}` : disabled,
           host(protocol, config.baseUrl) + ' · ' + keySummary(), t(`当前 ${count} 档路由`, `${count} tiers active`)] });
@@ -449,14 +449,25 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
           const chosen = await pickCustomModel(config, role);
           if (chosen === undefined) continue;
           if (role === 'standard') {
-            update({ KWCR_MODEL: chosen }, { model: chosen });
-            notify(t('✓ 主模型已更新 · ', '✓ Primary model updated · ') + chosen);
+            const effort = await pickThinking(role + t(' · 思考深度', ' · Thinking effort'));
+            if (effort === undefined) continue;
+            const thinking = effort !== 'off';
+            const standard = { model: chosen, thinking, effort: effort === 'off' ? config.effort : effort };
+            update({ KWCR_MODEL: chosen, KWCR_THINKING: thinking ? 'enabled' : 'disabled',
+              ...(thinking && { KWCR_REASONING_EFFORT: effort }) },
+              { ...standard, ...(config.routing?.standard && { routing: { ...config.routing, standard } }) });
+            notify(t('✓ 主模型已更新 · ', '✓ Primary model updated · ') + chosen + ' · ' + effort);
             continue;
           }
           const efforts: Preset[] = role === 'fast' ? ['off', 'low', 'medium', 'high', 'max'] : ['high', 'max', 'medium', 'low'];
           let effort: Preset | undefined;
           if (chosen) {
-            const choice = await pick(efforts, role + t(' · 思考深度', ' · Thinking effort'), { meta: () => [t('推荐', 'Recommended')] });
+            const tier = config.routing?.[role];
+            const active = tier ? efforts.indexOf(tier.thinking === false ? 'off' : tier.effort ?? (role === 'fast' ? 'low' : 'high')) : -1;
+            const choice = await pick(efforts, role + t(' · 思考深度', ' · Thinking effort'), {
+              initial: Math.max(0, active),
+              meta: () => marked(efforts.map((_, i) => i === 0 ? t('推荐', 'Recommended') : ''), active),
+            });
             if (choice === undefined) continue;
             effort = efforts[choice];
           }
@@ -520,7 +531,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       if (model) return activate({ ...next, model }, false);
     }
   };
-  const selectThinking = async () => {
+  const thinkingChoices = () => {
     const choices: [Preset, string, string][] = [
       ['high', t('高深度 · high', 'High'), t('推荐 · 精度与速度平衡', 'Recommended · Balanced speed and accuracy')],
       ['medium', t('中等深度 · medium', 'Medium'), t('常规审查', 'Routine review')],
@@ -528,11 +539,19 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       ['low', t('轻量快速 · low', 'Low'), t('低延迟快审', 'Fast review')],
       ['off', t('关闭思考 · off', 'Off'), t('直接输出', 'Direct response')],
     ];
-    const depths = choices.filter(([depth]) => depth !== 'medium' || !isDeepSeek(config));
-    const index = await pick(depths.map(([, label]) => label), menu()[6], {
-      meta: () => marked(depths.map(([, , note]) => note), depths.findIndex(([depth]) => depth === activeThinking(config))),
+    return choices.filter(([depth]) => depth !== 'medium' || !isDeepSeek(config));
+  };
+  const pickThinking = async (title: string) => {
+    const depths = thinkingChoices();
+    const initial = depths.findIndex(([depth]) => depth === activeThinking(config));
+    const index = await pick(depths.map(([, label]) => label), title, {
+      initial, meta: () => marked(depths.map(([, , note]) => note), initial),
     });
-    if (index !== undefined) saveThinking(depths[index][0]);
+    return index === undefined ? undefined : depths[index][0];
+  };
+  const selectThinking = async () => {
+    const depth = await pickThinking(menu()[6]);
+    if (depth !== undefined) saveThinking(depth);
   };
   const settings = [selectModel, selectThinking, switchRepo, () => keyPrompt(false), switchLanguage];
   const resolve = async (choice: number) => {

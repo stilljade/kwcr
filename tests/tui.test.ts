@@ -578,6 +578,54 @@ for (const lang of ['zh', 'en'] as const) {
     });
   });
 
+  test(lang + ' standard writes once per confirmation and tier cursors follow active efforts', async () => {
+    const long = 'example-' + 'long-model-'.repeat(12);
+    const writes: unknown[] = [];
+    const steps = [
+      6, undefined, 5, 2,
+      0, undefined, 0, 0, undefined,
+      0, 0, 4, 0, 1, 2,
+      1, 1, 2, 1, 2, undefined,
+      2, 1, 1, 2, 2, undefined,
+      undefined, undefined, undefined,
+    ];
+    const depths = [1, 1, 1, 4, -1, 2, -1, 1];
+    const panels = ['primary · medium', 'primary · medium', 'primary · medium', long + ' · off', 'primary · max'];
+    await selectAction({ lang, apiKey: '', baseUrl: 'http://localhost', provider: 'openai', model: 'primary', effort: 'medium' },
+      async () => assert.fail(), values => writes.push(values), {
+        async loadModels() { return { ok: true, models: [long, 'primary'] }; },
+        async pick(items, title, frame) {
+          assert(steps.length, title);
+          const initial = frame.initial ?? 0;
+          const render = (columns: number, rows: number) => checkFrame(frame.render(initial, false, undefined, { columns, rows }), columns, rows);
+          if (items.length < 10) for (const [columns, rows] of viewports) render(columns, rows);
+          const text = render(161, 58);
+          if (items[0].includes('standard') && panels.length) {
+            const expected = panels.shift()!;
+            const first = text.split(items[1])[0];
+            assert(first.replace(/\s/g, '').includes(expected.replace(/\s/g, '')), text);
+            if (expected.endsWith('max')) assert(text.includes((en ? '✓ Primary model updated' : '✓ 主模型已更新') + ' · ' + expected));
+            if (expected.endsWith('medium')) assert.equal(writes.length, 0);
+          }
+          if (title.endsWith(en ? 'Thinking effort' : '思考深度')) {
+            const active = depths.shift()!;
+            assert.equal(frame.initial, Math.max(0, active));
+            assert.equal(text.match(/✓/g)?.length ?? 0, Number(active >= 0));
+            if (active >= 0) assert.match(text, /▌[^\n]*✓/);
+            assert.match(text, en ? /Recommended/ : /推荐/);
+          }
+          return steps.shift();
+        },
+      });
+    assert.deepEqual([steps, depths, panels], [[], [], []]);
+    assert.deepEqual(writes, [
+      { KWCR_MODEL: long, KWCR_THINKING: 'disabled' },
+      { KWCR_MODEL: 'primary', KWCR_THINKING: 'enabled', KWCR_REASONING_EFFORT: 'max' },
+      { KWCR_FAST_MODEL: 'primary', KWCR_FAST_EFFORT: 'medium' },
+      { KWCR_DEEP_MODEL: 'primary', KWCR_DEEP_EFFORT: 'max' },
+    ]);
+  });
+
   test(lang + ' raw provider hub, live filtering, tier edits, refresh and cancellation fit all viewports', async t => {
     const root = tempDir(t);
     for (const [columns, rows] of viewports) {
@@ -588,8 +636,9 @@ for (const lang of ['zh', 'en'] as const) {
       const snapshots: ReturnType<typeof reload>[] = [];
       const keys = [
         'sm', 'qQ\r',
+        '1', 'gpt-5\r', esc,
         '1', 'qQ\x7f\x1b\x1b',
-        '1', '\x1b[6~\x1b[5~\x1b[F\x1b[H\x1b[B\x1b[Agpt-5x\b\r',
+        '1', '\x1b[6~\x1b[5~\x1b[F\x1b[H\x1b[B\x1b[Agpt-5x\b\r', '2',
         '2', 'claude\r', esc,
         '2', 'claude\r', 'q\r',
         '3', 'new-id\r', '2',
@@ -650,8 +699,8 @@ for (const lang of ['zh', 'en'] as const) {
     for (const [columns, rows] of viewports) {
       const file = join(root, String(columns)), reload = () => loadConfig(file, {});
       saveConfig({ KWCR_LANG: lang, DEEPSEEK_API_KEY: 'fixture' }, file);
-      const answers = ['m', 'q', '2', '', 'fixture-value', '2', 'm', '', '1', '1',
-        '2', '2', '3', '3', '1', '1', '4', 'https://gateway.example/v1', '', '1', '3', 'manual', esc, esc,
+      const answers = ['m', 'q', '2', '', 'fixture-value', '2', 'm', '', '1', '1', '1',
+        '2', '2', '3', '3', '1', '1', '4', 'https://gateway.example/v1', '', '1', '3', 'manual', '1', esc, esc,
         'm', '3', 'http://localhost', '', 'fallback', 'q'];
       const loads: string[] = [], screens: string[] = [];
       const snapshots: ReturnType<typeof reload>[] = [];

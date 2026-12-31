@@ -414,12 +414,17 @@ test('switching to DeepSeek isolates saved profiles, checkpoints and credentials
     save({ KWCR_PROVIDER: provider, KWCR_BASE_URL: 'https://gateway.example/v1', KWCR_API_KEY: apiKey,
       KWCR_MODEL: 'primary', KWCR_THINKING: 'disabled', KWCR_REASONING_EFFORT: 'medium',
       KWCR_FAST_MODEL: 'screen', KWCR_FAST_EFFORT: 'off', KWCR_DEEP_MODEL: 'reason', KWCR_DEEP_EFFORT: 'max' });
-    const original = reload();
     const menu = async (...answers: string[]) => {
       await selectAction(reload(), async () => { assert(answers.length); return answers.shift()!; }, save,
         { reload, write(text) { assert(!text.includes(apiKey) && !text.includes(vendor)); } });
       assert.deepEqual(answers, []);
     };
+    const custom = provider === 'openai' ? '3' : '2';
+    await menu('m', custom, '1', '4', 'updated', provider === 'openai' ? '3' : '5', '\x1b', '\x1b', 'q');
+    const original = reload();
+    assert.equal(original.model, 'updated');
+    assert.equal(original.thinking, provider === 'openai');
+    assert.equal(original.effort, provider === 'openai' ? 'max' : 'medium');
     await menu('m', '1', '1', 'q');
     const { savedCustom, ...active } = reload();
     assert.deepEqual(active, clean);
