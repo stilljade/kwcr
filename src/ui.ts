@@ -236,11 +236,11 @@ type HeaderConfig = Thinking & Pick<ClientConfig, 'apiKey' | 'model' | 'provider
   lang?: Language; routing?: ModelRouting; savedCustom?: { apiKey?: string };
 };
 export function formatModelBadge(config: Pick<HeaderConfig, 'provider' | 'model' | 'routing'>, lang: Language = 'zh') {
-  if (!config.provider || config.provider === 'deepseek') return config.model ?? 'deepseek-flash';
-  const anthropic = config.provider === 'anthropic';
-  const model = config.model ?? customModels[config.provider];
   const tiers = 1 + Number(!!config.routing?.fast) + Number(!!config.routing?.deep);
-  return (anthropic ? 'Anthropic' : 'OpenAI') + ' · ' + model + (tiers > 1 ? ` (${tiers}${lang === 'en' ? ' tiers' : '档'})` : '');
+  const suffix = tiers > 1 ? ` (${tiers}${lang === 'en' ? ' tiers' : '档'})` : '';
+  if (!config.provider || config.provider === 'deepseek') return (config.model ?? 'deepseek-flash') + suffix;
+  const model = config.model ?? customModels[config.provider];
+  return (config.provider === 'anthropic' ? 'Anthropic' : 'OpenAI') + ' · ' + model + suffix;
 }
 export function displaySetting(text: string, config: Pick<HeaderConfig, 'apiKey' | 'savedCustom'>) {
   return displayText(text, configSecrets(config));

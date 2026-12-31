@@ -96,8 +96,10 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
   let deepSeekDefaults: Partial<Settings> = isDeepSeek(config) ? config : { apiKey: '', thinking: true, effort: undefined };
   const saveModel = (model: string) => {
     const switching = !isDeepSeek(config);
+    const source = switching ? deepSeekDefaults : config;
+    const routing = source.routing && { ...source.routing, standard: { ...source.routing.standard, model } };
     update({ KWCR_PROVIDER: undefined, KWCR_BASE_URL: undefined, KWCR_MODEL: undefined, KWCR_API_KEY: undefined, DEEPSEEK_MODEL: model },
-      switching ? { ...deepSeekDefaults, lang: config.lang, provider: undefined, routing: undefined, baseUrl: deepSeekDefaults.baseUrl, savedCustom: activeProfile(config), model } : { model });
+      switching ? { ...deepSeekDefaults, lang: config.lang, provider: undefined, routing, baseUrl: deepSeekDefaults.baseUrl, savedCustom: activeProfile(config), model } : { model, routing });
     if (switching) balance = undefined;
     notify(t('✓ 模型已切换为 ', '✓ Switched model to ') + (config.model ?? models[0]));
   };
@@ -105,7 +107,8 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     const prefix = isDeepSeek(config) ? 'DEEPSEEK' : 'KWCR';
     const values: Record<string, string> = { [prefix + '_THINKING']: depth === 'off' ? 'disabled' : 'enabled' };
     if (depth !== 'off') values[prefix + '_REASONING_EFFORT'] = depth;
-    update(values, { thinking: depth !== 'off', ...(depth === 'off' ? {} : { effort: depth }) });
+    const standard = { model: config.model, thinking: depth !== 'off', effort: depth === 'off' ? config.effort : depth };
+    update(values, { ...standard, ...(config.routing && { routing: { ...config.routing, standard } }) });
     notify(t('✓ 思考深度已切换为 ', '✓ Thinking effort: ') + formatThinking(config, config.lang));
   };
   const switchLanguage = () => {
@@ -163,25 +166,34 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     warn(t(`无新增提交，请选择其他基线或审查最新提交（${title}相对 ${name}）。`,
       `No new commits on ${title} vs ${name}. Pick another base or review the latest commit.`));
   };
-  const pick = async (items: string[], title: string, { meta = () => [], main = false, initial = 0, hint = '' }:
-    { meta?: () => string[]; main?: boolean; initial?: number; hint?: string } = {}) => {
+  type Panel = () => { items: string[]; title: string; notes: string[] };
+  const pick = async (items: string[], title: string, { panel, meta = () => [], main = false, initial = 0, hint = '' }:
+    { panel?: Panel; meta?: () => string[]; main?: boolean; initial?: number; hint?: string } = {}) => {
     const page = createPager();
     if (options.pick) return options.pick(items, title, {
       initial,
-      action(key) { if (page.move(key)) return 'draw'; page.reset(); },
+      action(key) {
+        if (page.move(key)) return 'draw';
+        page.reset();
+        if (key === 'l' && panel) { switchLanguage(); return 'draw'; }
+      },
       render: (index, _, window, size) => {
         const { w, p, finish } = canvas(size?.columns ?? columns, size?.rows ?? rows, color,'reader');
-        const start = window?.start ?? 0, end = window?.end ?? items.length, notes = meta();
-        const room = (size?.rows ?? rows) - (end - start + 3 + Number(!!status));
-        const lines = [p.brand('◈ ') + p.bold(fit(title))];
+        const view = panel?.() ?? { items, title, notes: meta() };
+        const start = window?.start ?? 0, end = window?.end ?? items.length;
+        const compact = panel && w < 58 && (size?.rows ?? rows) <= 15;
+        const room = compact ? 0 : (size?.rows ?? rows) - (end - start + 3 + Number(!!status));
+        const lines = [p.brand('◈ ') + p.bold(fit(view.title))];
+        if (compact && status) lines.push(paintStatus(fit(status)));
         if (room >= 2) lines.push('');
-        for (let i = start; i < end; i++) lines.push(row(items[i], notes[i], i === index, w, true));
-        if (status) lines.push(paintStatus(fit(status)));
+        const focus = lines.length + index - start;
+        for (let i = start; i < end; i++) lines.push(row(view.items[i], view.notes[i], i === index, w, true));
+        if (!compact && status) lines.push(paintStatus(fit(status)));
         if (room >= 1) lines.push('');
         const pager = window ? `${index + 1}/${items.length} · ` : '';
         const hint = t('↑↓ 移动  Enter 确认  Esc 返回', '↑↓ Move  Enter Select  Esc Back');
         lines.push(p.muted(pager + (displayWidth(pager + hint) <= w ? hint : '↑↓ Enter Esc')));
-        return finish(lines,page,index-start+1+Number(room>=2));
+        return finish(lines, page, focus);
       },
     });
     const notes = meta();
@@ -220,6 +232,10 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       const result = reduceSelection(initial, menuKey(key, main), items.length);
       if (result.cancelled || result.confirmed !== undefined) return result.confirmed;
     }
+  };
+  const pickPanel = (panel: Panel, initial = 0) => {
+    const { items, title, notes } = panel();
+    return pick(items, title, { initial, meta: () => notes, panel });
   };
   const row = (name: string, note = '', focused: boolean, w: number, stack = false) => {
     const label = fit(name), value = fit(note);
@@ -266,8 +282,71 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     const candidates = await probeBases(root, target.name, signal, target.ref).catch(() => []);
     if (!signal?.aborted) return compare(root, target.ref, t('分支 ', 'branch ') + target.name, candidates);
   };
+  const tierTitle = () => t('按任务风险自动分档', 'Auto effort tiers by risk');
+  const tierState = () => {
+    const { fast, deep } = config.routing ?? {};
+    const std = activeThinking(config);
+    return { std, count: 1 + Number(!!fast) + Number(!!deep),
+      fast: fast && (fast.thinking === false ? 'off' : fast.effort ?? std), deep: deep && (deep.effort ?? std) };
+  };
+  const manageDeepSeekTiers = async () => {
+    while (!signal?.aborted && isDeepSeek(config)) {
+      const { fast, std, deep, count } = tierState();
+      const recommended = fast === 'low' && std === 'high' && deep === 'max';
+      const index = await pickPanel(() => {
+        const fallback = t(`跟随主档（${std}）`, `Uses primary (${std})`);
+        const items = [
+          t('启用推荐分档（low / high / max）', 'Use recommended (low / high / max)'),
+          t('轻审思考深度（fast · 筛查/低风险）', 'Fast effort (screening / low-risk)'),
+          t('主审思考深度（standard · 常规）', 'Primary effort (standard)'),
+          t('深审思考深度（deep · 高风险/P0）', 'Deep effort (high-risk / P0)'),
+        ];
+        const notes = [recommended ? t('✓ 已启用', '✓ Active') : t('低风险 low · 常规 high · 高危 max', 'Low-risk low · Std high · High-risk max'),
+          fast ?? fallback, std, deep ?? fallback];
+        if (count > 1) {
+          items.push(t('关闭自动分档（固定单档）', 'Disable auto tiers (fixed effort)'));
+          notes.push(t(`当前 ${count} 档路由`, `${count} tiers active`));
+        }
+        return { title: tierTitle(), items, notes };
+      });
+      status = undefined;
+      if (index === undefined) return;
+      if (index === 0) {
+        const values = { DEEPSEEK_THINKING: 'enabled', DEEPSEEK_REASONING_EFFORT: 'high',
+          DEEPSEEK_FAST_EFFORT: 'low', DEEPSEEK_DEEP_EFFORT: 'max' };
+        const { thinking, effort, routing } = settingsFromValues({ ...values, DEEPSEEK_MODEL: config.model });
+        update(values, { thinking, effort, routing });
+        notify(t('✓ 已启用自动分档 · low / high / max', '✓ Auto tiers enabled · low / high / max'));
+      } else if (index === 4) {
+        update({ DEEPSEEK_FAST_EFFORT: undefined, DEEPSEEK_DEEP_EFFORT: undefined }, { routing: undefined });
+        notify(t('✓ 已关闭自动分档', '✓ Auto tiers disabled'));
+      } else if (index === 2) {
+        const depth = await pickThinking(() => t('主审 · 思考深度', 'Primary · Thinking effort'));
+        if (depth !== undefined) saveThinking(depth);
+      } else {
+        const role = index === 1 ? 'fast' : 'deep';
+        const current = role === 'fast' ? fast : deep;
+        const depths: Preset[] = role === 'fast' ? ['low', 'off', 'high', 'max'] : ['max', 'high', 'low'];
+        const active = current ? depths.indexOf(current) : -1;
+        const choice = await pickPanel(() => {
+          const items: string[] = [...depths];
+          if (current) items.push(t('关闭此档（跟随主档）', 'Disable tier (use primary)'));
+          return { title: role + t(' · 思考深度', ' · Thinking effort'), items,
+            notes: marked(items.map((_, i) => i ? '' : t('推荐', 'Recommended')), active) };
+        }, Math.max(0, active));
+        if (choice === undefined) continue;
+        const chosen = depths[choice];
+        const standard = { model: config.model, thinking: config.thinking !== false, effort: config.effort };
+        const routing = { ...config.routing, standard };
+        if (chosen) routing[role] = chosen === 'off' ? { thinking: false } : { thinking: true, effort: chosen };
+        else delete routing[role];
+        update({ [role === 'fast' ? 'DEEPSEEK_FAST_EFFORT' : 'DEEPSEEK_DEEP_EFFORT']: chosen },
+          { routing: routing.fast || routing.deep ? routing : undefined });
+      }
+    }
+  };
   const selectModel = async () => {
-    const official = t('DeepSeek 官方', 'DeepSeek official');
+    const official = () => t('DeepSeek 官方', 'DeepSeek official');
     const label = (protocol: Protocol) => protocol === 'openai' ? 'OpenAI-compatible' : 'Anthropic';
     const host = (protocol: Protocol, baseUrl?: string) => {
       try { return safeEndpoint(baseUrl, defaultUrls[protocol]).host; } catch { return t('端点无效', 'Invalid endpoint'); }
@@ -449,7 +528,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
           const chosen = await pickCustomModel(config, role);
           if (chosen === undefined) continue;
           if (role === 'standard') {
-            const effort = await pickThinking(role + t(' · 思考深度', ' · Thinking effort'));
+            const effort = await pickThinking(() => role + t(' · 思考深度', ' · Thinking effort'));
             if (effort === undefined) continue;
             const thinking = effort !== 'off';
             const standard = { model: chosen, thinking, effort: effort === 'off' ? config.effort : effort };
@@ -488,22 +567,32 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       return protocol === 'anthropic' ? 'Anthropic Messages API' : 'OpenAI / Ollama / OpenRouter';
     };
     while (!signal?.aborted) {
-      const index = await pick([official, t('自定义接入（Anthropic）', 'Custom · Anthropic'),
-        t('自定义接入（OpenAI-compatible）', 'Custom · OpenAI-compatible')], menu()[5], {
-        initial: isDeepSeek(config) ? 0 : config.provider === 'anthropic' ? 1 : 2,
-        meta: () => [isDeepSeek(config) ? '✓ ' + (config.model ?? models[0]) : models.join(' / '), customNote('anthropic'), customNote('openai')],
-      });
+      const index = await pickPanel(() => {
+        const { count } = tierState();
+        const suffix = count > 1 ? t(` · ${count}档`, ` · ${count} tiers`) : '';
+        const note = isDeepSeek(config) ? '✓ ' + (config.model ?? models[0]) + suffix : models.join(' / ');
+        return { title: menu()[5], items: [official(), t('自定义接入（Anthropic）', 'Custom · Anthropic'),
+          t('自定义接入（OpenAI-compatible）', 'Custom · OpenAI-compatible')], notes: [note, customNote('anthropic'), customNote('openai')] };
+      }, isDeepSeek(config) ? 0 : config.provider === 'anthropic' ? 1 : 2);
       status = undefined;
       if (index === undefined) return;
       if (index === 0) {
         while (!signal?.aborted) {
           const current = models.indexOf(config.model ?? models[0]);
-          const choice = await pick([...models, t('其他 DeepSeek 模型名…', 'Other DeepSeek model…')], official, {
-            meta: () => marked([t('推荐 · 快速经济', 'Recommended · Fast, low cost'), t('旗舰深度推理', 'Advanced reasoning'), ''],
-              isDeepSeek(config) ? current < 0 ? 2 : current : -1),
+          const choice = await pickPanel(() => {
+            const items = [...models, t('其他 DeepSeek 模型名…', 'Other DeepSeek model…')];
+            const notes = marked([t('推荐 · 快速经济', 'Recommended · Fast, low cost'), t('旗舰深度推理', 'Advanced reasoning'), ''],
+              isDeepSeek(config) ? current < 0 ? 2 : current : -1);
+            if (isDeepSeek(config)) {
+              const { fast, std, deep, count } = tierState();
+              items.push(tierTitle());
+              notes.push(count > 1 ? `${fast ?? std} / ${std} / ${deep ?? std}` : t(`关闭 · 固定 ${std}`, `Off · fixed ${std}`));
+            }
+            return { title: official(), items, notes };
           });
           status = undefined;
           if (choice === undefined) break;
+          if (choice === 3) { await manageDeepSeekTiers(); continue; }
           const model = models[choice] ?? await manual();
           if (!model) continue;
           saveModel(model);
@@ -541,16 +630,17 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     ];
     return choices.filter(([depth]) => depth !== 'medium' || !isDeepSeek(config));
   };
-  const pickThinking = async (title: string) => {
+  const pickThinking = async (title: () => string) => {
     const depths = thinkingChoices();
     const initial = depths.findIndex(([depth]) => depth === activeThinking(config));
-    const index = await pick(depths.map(([, label]) => label), title, {
-      initial, meta: () => marked(depths.map(([, , note]) => note), initial),
-    });
+    const index = await pickPanel(() => {
+      const choices = thinkingChoices();
+      return { title: title(), items: choices.map(([, label]) => label), notes: marked(choices.map(([, , note]) => note), initial) };
+    }, initial);
     return index === undefined ? undefined : depths[index][0];
   };
   const selectThinking = async () => {
-    const depth = await pickThinking(menu()[6]);
+    const depth = await pickThinking(() => menu()[6]);
     if (depth !== undefined) saveThinking(depth);
   };
   const settings = [selectModel, selectThinking, switchRepo, () => keyPrompt(false), switchLanguage];

@@ -481,3 +481,135 @@ test('legacy custom fields cannot prevent a clean DeepSeek switch', t => {
   assert.equal(config.routing, undefined);
   assert.deepEqual(config.savedCustom, { provider: 'anthropic', deepModel: 'valid' });
 });
+
+test('native DeepSeek tiers validate even when shadowed, route by risk and survive custom profile switches', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'kwcr-native-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const provider of ['openai', 'anthropic']) {
+    const path = join(root, provider), read = (env = {}) => loadConfig(path, env);
+    const save = (values: Parameters<typeof saveConfig>[0]) => saveConfig(values, path);
+    const native = { DEEPSEEK_MODEL: 'deepseek-flash', DEEPSEEK_REASONING_EFFORT: 'high',
+      DEEPSEEK_FAST_EFFORT: 'low', DEEPSEEK_DEEP_EFFORT: 'max', DEEPSEEK_API_KEY: randomUUID() };
+    const original = checkpointModel(read());
+    save(native);
+    const config = read();
+    assert.notEqual(checkpointModel(config), original);
+    assert.deepEqual(config.routing, { fast: { thinking: true, effort: 'low' }, deep: { thinking: true, effort: 'max' },
+      standard: { model: 'deepseek-flash', thinking: true, effort: 'high' } });
+    assert.deepEqual(routeForTriage(config.routing), config.routing.fast);
+    assert.deepEqual(routeForLightShard(config.routing), { thinking: false });
+    assert.deepEqual([tail, source, lock, sql, file('src/pay.ts', 'payment()'), file('src/user.ts', 'jwt.verify()'),
+      file('src/store.ts', 'ALTER TABLE orders')].map(f => selectReviewRoute([f], config).override?.effort),
+    ['low', 'high', 'max', 'max', 'max', 'max', 'max']);
+    assert.deepEqual(read({ DEEPSEEK_FAST_EFFORT: 'off' }).routing?.fast, { thinking: false });
+    for (const key of ['DEEPSEEK_FAST_EFFORT', 'DEEPSEEK_DEEP_EFFORT']) {
+      assert.notEqual(checkpointModel(config), checkpointModel(read({ [key]: 'high' })));
+      assert.throws(() => read({ [key]: 'medium', KWCR_PROVIDER: provider, KWCR_FAST_EFFORT: 'off', KWCR_DEEP_EFFORT: 'high' }), new RegExp(key));
+    }
+    assert.throws(() => save({ DEEPSEEK_DEEP_EFFORT: 'off' }), /DEEPSEEK_DEEP_EFFORT/);
+    assert.equal(read({ KWCR_FAST_EFFORT: 'medium' }).routing?.fast?.effort, 'medium');
+    assert.equal(read({ KWCR_DEEP_EFFORT: 'low' }).routing?.deep?.effort, 'low');
+    assert.equal(read({ KWCR_PROVIDER: provider }).routing, undefined);
+    save({ KWCR_PROVIDER: provider, KWCR_API_KEY: randomUUID(), KWCR_MODEL: 'primary', KWCR_REASONING_EFFORT: 'medium',
+      KWCR_FAST_MODEL: 'screen', KWCR_FAST_EFFORT: 'off', KWCR_DEEP_MODEL: 'reason', KWCR_DEEP_EFFORT: 'high' });
+    const custom = read();
+    assert.equal(checkpointModel(custom), checkpointModel(read({ DEEPSEEK_FAST_EFFORT: 'max', DEEPSEEK_DEEP_EFFORT: 'low' })));
+    const menu = async (...steps: string[]) => {
+      await selectAction(read(), async () => { assert(steps.length); return steps.shift()!; }, save, { reload: read });
+      assert.deepEqual(steps, []);
+    };
+    await menu('m', '1', '1', 'q');
+    assert.deepEqual(read().routing, config.routing);
+    assert.equal(checkpointModel(read()), checkpointModel(config));
+    await menu('m', provider === 'openai' ? '3' : '2', '1', 'q');
+    assert.deepEqual(read(), custom);
+    await menu('m', '1', '1', 'q');
+    assert.deepEqual(read().routing, config.routing);
+  }
+});
+
+const accepted = () => Response.json({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] });
+const rejected = (message: string) => Response.json({ error: { type: 'invalid_request_error', message } }, { status: 400 });
+const enumError = 'invalid_enum_value: output_config.effort mapped to reasoning_effort, expected "low", "medium", "high", "xhigh"';
+
+test('Anthropic negotiates max once per client and preserves the original thinking budget', async () => {
+  for (const [errors, expected, normal] of [
+    [[], ['max'], 'low'],
+    [[enumError], ['max', 'xhigh'], 'low'],
+    [["reasoning_effort must be 'low', 'medium' or 'high'"], ['max', 'high'], 'low'],
+    [['output_config: extra inputs are not permitted'], ['max', undefined], undefined],
+    [['unknown field output_config, received {"effort":"max"}'], ['max', undefined], undefined],
+    [[enumError, 'unsupported effort', 'invalid effort'], ['max', 'xhigh', 'high', undefined], 'low'],
+  ] as const) {
+    const sent: number[] = [], efforts: (string | undefined)[] = [], budgets: number[] = [];
+    const client = anthropicClient({ apiKey: randomUUID(), effort: 'max', fetchImpl: async (_, init) => {
+      const { output_config, thinking } = JSON.parse(String(init?.body));
+      efforts.push(output_config?.effort);
+      budgets.push(thinking.budget_tokens);
+      return efforts.length <= errors.length ? rejected(errors[efforts.length - 1]) : accepted();
+    } });
+    const first = await client.complete(prompt, [], signal, 65536, undefined, n => sent.push(n));
+    assert.deepEqual(efforts, expected);
+    assert.deepEqual(sent, Array.from({ length: expected.length + 1 }, (_, i) => i));
+    assert.equal(first.usage.requests, expected.length);
+    assert.equal((await client.complete(prompt, [], signal, 65536)).usage.requests, 1);
+    assert.deepEqual(efforts, [...expected, expected.at(-1)]);
+    assert.deepEqual(budgets, efforts.map(() => 32768));
+    await client.complete(prompt, [], signal, 65536, 1, undefined, { effort: 'low' });
+    assert.equal(efforts.at(-1), normal);
+    assert.equal(budgets.at(-1), 1024);
+  }
+});
+
+test('late max rejections from eight parallel shards neither promote nor double-demote the negotiated effort', async () => {
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  const sent: string[] = [];
+  const client = anthropicClient({ apiKey: randomUUID(), effort: 'max', fetchImpl: async (_, init) => {
+    const depth = JSON.parse(String(init?.body)).output_config?.effort;
+    sent.push(depth);
+    if (depth === 'max') {
+      if (sent.length > 1) await delayed;
+      return rejected(enumError);
+    }
+    if (depth === 'xhigh') return rejected('unsupported effort');
+    return accepted();
+  } });
+  const calls = Array.from({ length: 8 }, () => client.complete(prompt, [], signal, 65536));
+  try { assert.equal((await calls[0]).usage.requests, 3); }
+  finally { release(); }
+  assert.deepEqual((await Promise.all(calls)).map(turn => turn.usage.requests), [3, 2, 2, 2, 2, 2, 2, 2]);
+  await client.complete(prompt, [], signal, 65536);
+  assert.deepEqual(sent, [...Array(8).fill('max'), 'xhigh', ...Array(9).fill('high')]);
+});
+
+test('Anthropic reads only 8192 bytes, cancels streams and hides unrelated or unreadable HTTP failures', async () => {
+  let cancelled = 0, calls = 0;
+  const failures = [
+    () => rejected('damaged request or invalid model name'),
+    () => rejected('invalid_enum_value: model must match an allowed name'),
+    () => new Response(new ReadableStream({ start(c) { c.error(new Error('private response')); } }), { status: 400 }),
+    () => new Response(new ReadableStream({
+      start(c) { c.enqueue(Buffer.from('界'.repeat(2730) + '  effort')); },
+      cancel() { cancelled++; },
+    }), { status: 400 }),
+    () => new Response(new ReadableStream({
+      type: 'bytes', start(c) { c.enqueue(Buffer.from('x'.repeat(8192) + enumError)); },
+      cancel() { cancelled++; },
+    }), { status: 400 }),
+  ];
+  const client = anthropicClient({ apiKey: randomUUID(), effort: 'max', fetchImpl: async () => failures[calls++]() });
+  for (let i = 0; i < failures.length; i++) {
+    await assert.rejects(client.complete(prompt, [], signal, 65536), { message: 'Model HTTP 400', attempts: 1, retryable: false });
+    assert.equal(calls, i + 1);
+  }
+  assert.equal(cancelled, 2);
+});
+
+test('Anthropic reports cumulative transport and negotiation attempts even when the final request fails', async () => {
+  const sent: number[] = [];
+  const responses = [new Response(null, { status: 503, headers: { 'retry-after': '0' } }), rejected(enumError), rejected('bad model')];
+  const client = anthropicClient({ apiKey: randomUUID(), effort: 'max', fetchImpl: async () => responses.shift()! });
+  await assert.rejects(client.complete(prompt, [], signal, 65536, 2, n => sent.push(n)), { message: 'Model HTTP 400', attempts: 3 });
+  assert.deepEqual(sent, [0, 1, 2, 3]);
+});

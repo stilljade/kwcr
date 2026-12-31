@@ -543,7 +543,8 @@ test('progress floors shard bar until 25/25, preserves 24/25 and time on 40 colu
 test('model badges distinguish providers and count only configured tiers', () => {
   const routing = { fast: { thinking: false }, deep: { thinking: true } };
   assert.equal(formatModelBadge({}, 'en'), 'deepseek-flash');
-  assert.equal(formatModelBadge({ provider: 'deepseek', model: 'deepseek-v4-pro', routing }, 'zh'), 'deepseek-v4-pro');
+  assert.equal(formatModelBadge({ provider: 'deepseek', model: 'deepseek-v4-pro', routing }, 'zh'), 'deepseek-v4-pro (3档)');
+  assert.equal(formatModelBadge({ routing }, 'en'), 'deepseek-flash (3 tiers)');
   assert.equal(formatModelBadge({ provider: 'anthropic', model: 'claude' }, 'en'), 'Anthropic · claude');
   assert.equal(formatModelBadge({ provider: 'openai', model: 'gpt-5', routing }, 'en'), 'OpenAI · gpt-5 (3 tiers)');
   assert.equal(formatModelBadge({ provider: 'openai', routing: { deep: routing.deep } }, 'zh'), 'OpenAI · gpt-5 (2档)');
@@ -560,6 +561,61 @@ for (const lang of ['zh', 'en'] as const) {
     if (en) assert.doesNotMatch(text.replaceAll('l 中文', ''), /\p{Script=Han}/u);
     return text;
   };
+  test(lang + ' native effort tiers enable, edit, cancel and disable without a reload at every viewport', async () => {
+    const writes: unknown[] = [];
+    const steps = [
+      5, 0, 3, 0, undefined, undefined, 0, 3,
+      1, undefined, 2, undefined, 3, undefined,
+      1, 1, 2, 1, 3, 1, 1, 4, undefined, 3, 3, 3, 1, 0, 4,
+      undefined, undefined, undefined, undefined,
+    ];
+    const cursors = [0, 0, 0, 0, 0, 0, 1, 1, -1];
+    const summaries = [en ? 'Off · fixed high' : '关闭 · 固定 high', 'low / high / max', 'low / high / max',
+      'max / max / high', en ? 'Off · fixed max' : '关闭 · 固定 max'];
+    await selectAction({ lang, apiKey: 'fixture' }, async () => assert.fail(), values => writes.push(values), {
+      color: true,
+      async pick(items, title, frame) {
+        assert(steps.length, title);
+        const index = frame.initial ?? 0;
+        const render = (columns: number, rows: number, focus = index) =>
+          checkFrame(frame.render(focus, false, undefined, { columns, rows }), columns, rows);
+        for (const [columns, rows] of viewports) {
+          render(columns, rows);
+          if (items.length < 10) render(columns, rows, items.length - 1);
+        }
+        const text = render(161, 58);
+        if (title === (en ? 'DeepSeek official' : 'DeepSeek 官方')) {
+          assert.equal(items[3], en ? 'Auto effort tiers by risk' : '按任务风险自动分档');
+          assert(text.includes(summaries.shift()!), text);
+        } else if (title === (en ? 'Switch model' : '切换模型') && writes.length === 1) {
+          assert(text.includes('✓ deepseek-flash · 3' + (en ? ' tiers' : '档')), text);
+        } else if (title === (en ? 'Auto effort tiers by risk' : '按任务风险自动分档')) {
+          if (writes.length === 1) assert(text.includes(en ? '✓ Active' : '✓ 已启用'), text);
+          if (writes.length === 0 || writes.length === 6) assert.equal(items.length, 4);
+          if (writes.length === 1 && summaries.length === 4) {
+            const notice = en ? '✓ Auto tiers enabled · low / high / max' : '✓ 已启用自动分档 · low / high / max';
+            for (const [width, height] of viewports) assert(render(width, height).replace(/\s+/g, ' ').includes(notice));
+          }
+        } else if (title.endsWith(en ? 'Thinking effort' : '思考深度')) {
+          const active = cursors.shift()!;
+          assert.equal(index, Math.max(0, active));
+          assert.equal(text.includes('✓'), active >= 0);
+          if (active >= 0) assert.match(text, /▌[^\n]*✓/);
+          if (title.startsWith('fast')) assert.deepEqual(items.slice(0, 4), ['low', 'off', 'high', 'max']);
+          if (title.startsWith('deep')) assert.deepEqual(items.slice(0, 3), ['max', 'high', 'low']);
+        }
+        return steps.shift();
+      },
+    });
+    assert.deepEqual([steps, cursors, summaries], [[], [], []]);
+    assert.deepEqual(writes, [
+      { DEEPSEEK_THINKING: 'enabled', DEEPSEEK_REASONING_EFFORT: 'high', DEEPSEEK_FAST_EFFORT: 'low', DEEPSEEK_DEEP_EFFORT: 'max' },
+      { DEEPSEEK_FAST_EFFORT: 'off' }, { DEEPSEEK_THINKING: 'enabled', DEEPSEEK_REASONING_EFFORT: 'max' },
+      { DEEPSEEK_DEEP_EFFORT: 'high' }, { DEEPSEEK_FAST_EFFORT: undefined }, { DEEPSEEK_DEEP_EFFORT: undefined },
+      { DEEPSEEK_FAST_EFFORT: 'low' }, { DEEPSEEK_FAST_EFFORT: undefined, DEEPSEEK_DEEP_EFFORT: undefined },
+    ]);
+  });
+
   test(lang + ' three-tier dashboard keeps the read-only badge on the settings row', async () => {
     await selectAction({ lang, apiKey: 'fixture-key', provider: 'anthropic', model: 'claude-sonnet-4-5',
       routing: { fast: { thinking: false }, deep: { thinking: true } } }, async () => assert.fail(), () => assert.fail(), {
@@ -761,3 +817,28 @@ for (const lang of ['zh', 'en'] as const) {
       '4', esc, '4', '', esc, '1', '2', esc, esc, '2', '1', esc, '3', '1', esc, esc, esc, 'q');
   });
 }
+
+test('native tiers survive an in-memory custom round trip and primary effort changes', async () => {
+  const steps = [5, 1, 0, 5, 0, 1, 6, 2, 5, 0, 3, 2, 3, undefined, undefined, undefined, undefined];
+  const snapshots: unknown[] = [];
+  const writes: unknown[] = [];
+  await selectAction({ apiKey: 'fixture', lang: 'en', effort: 'high', savedCustom: {
+    provider: 'anthropic', model: 'primary', fastEffort: 'off', deepEffort: 'high',
+  }, routing: { fast: { effort: 'low', thinking: true }, deep: { effort: 'max', thinking: true },
+    standard: { effort: 'high', thinking: true } } }, async () => assert.fail(), v => writes.push(v), {
+    async loadBalance(cfg) { snapshots.push(cfg.routing); return undefined; },
+    async pick(items, title, frame) {
+      assert(steps.length, title);
+      if (title === 'DeepSeek official' && items.length === 4) {
+        const text = frame.render(0, false, undefined, { columns: 80, rows: 24 }).join('\n');
+        assert(text.includes(writes.length === 3 ? 'low / low / max' : 'low / off / max'), text);
+      }
+      return steps.shift();
+    },
+  });
+  assert.deepEqual(steps, []);
+  assert.deepEqual(snapshots, [{ fast: { effort: 'low', thinking: true }, deep: { effort: 'max', thinking: true },
+    standard: { model: 'deepseek-v4-pro', effort: 'high', thinking: true } }]);
+  assert.deepEqual(writes.slice(2), [{ DEEPSEEK_THINKING: 'enabled', DEEPSEEK_REASONING_EFFORT: 'low' },
+    { DEEPSEEK_THINKING: 'disabled' }]);
+});

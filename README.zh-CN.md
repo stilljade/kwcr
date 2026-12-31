@@ -103,10 +103,15 @@ KWCR_PROVIDER=openai KWCR_BASE_URL=http://localhost:YOUR_PORT/v1 KWCR_MODEL=YOUR
 - 环境变量优先于 `~/.kwcr.env` 的同名配置（POSIX 下仅本人可读写，权限 `0600`）。仅在新文件缺失时读取 `~/.kw-review.env`。不要把密钥写入仓库、提示词或日志。
 - 通用思考配置支持 `KWCR_THINKING`（`enabled` / `disabled`）和 `KWCR_REASONING_EFFORT`（`low` / `medium` / `high` / `max`；DeepSeek 原生接口将 `medium` 映射为 `high`，`DEEPSEEK_REASONING_EFFORT` 仍限 `low` / `high` / `max`）。未设置时分别回退读取 `DEEPSEEK_THINKING` 和 `DEEPSEEK_REASONING_EFFORT`。原生适配器还会在对应的 `KWCR_` 变量缺省时读取 `DEEPSEEK_MODEL` 和 `DEEPSEEK_BASE_URL`。
 - Anthropic 适配器支持 SSE 流式传输（180 秒空闲看门狗）、最多 3 处 `ephemeral` 前缀缓存断点（`system`、末尾工具、末尾用户块）、签名思考块跨轮回传，以及随思考开启发送 `output_config.effort` 与 `thinking.budget_tokens`。
+- Anthropic 网关首次请求直接发送 `max`。若 HTTP 400 拒绝该值，仅当网关列出 `xhigh` 时先尝试该档，随后尝试 `high`，仍被拒绝则对 `max` 省略 `output_config`。若网关拒绝字段本身，所有档位都省略该字段。同一客户端的后续轮次和分片复用协商结果。`max` 的思考预算仍为 32,768 个 token，受 `max_tokens - 1` 上限约束。无关的 400 直接报错。
 
 #### 可选确定性三档路由
 
-不配置 `KWCR_FAST_*` 和 `KWCR_DEEP_*` 时保持单模型运行。配置后，KWCR 会按 [routing.ts](src/review/routing.ts) 中的确定性风险信号自动分档，并在单个循环的 `explore`、`close`、`force`、`repair` 全程锁定同一模型以保住 KV-Cache 前缀。
+单个 DeepSeek 模型也能自动分档。在 **m → DeepSeek 官方 → 按任务风险自动分档 → 启用推荐分档** 中，一次设置 `DEEPSEEK_THINKING=enabled`、`DEEPSEEK_FAST_EFFORT=low`、`DEEPSEEK_REASONING_EFFORT=high` 和 `DEEPSEEK_DEEP_EFFORT=max`。初筛和低风险变更用 `low`，常规审查用 `high`，高危变更和 P0 复审用 `max`。车道 2 的轻审分片仍关闭思考。
+
+两个官方分档键均可选 `low`、`high`、`max`，仅 `DEEPSEEK_FAST_EFFORT` 还可选 `off`。关闭某一档后，该档审查跟随主档，关闭两档则恢复固定深度。自定义接入忽略这两个键，菜单切换保留双方配置。显式设置的 `KWCR_FAST_EFFORT` 和 `KWCR_DEEP_EFFORT` 分别优先于对应的官方档位。
+
+配置后，KWCR 会按 [routing.ts](src/review/routing.ts) 中的确定性风险信号自动分档，并在单个循环的 `explore`、`close`、`force`、`repair` 全程锁定同一模型以保住 KV-Cache 前缀。
 
 | 档位 | 配置变量 | 命中条件 |
 | --- | --- | --- |

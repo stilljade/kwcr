@@ -15,7 +15,7 @@ const noFollow = isWin ? 0 : (constants.O_NOFOLLOW ?? 0);
 const nonBlock = isWin ? 0 : (constants.O_NONBLOCK ?? 0);
 const configKeys = [
   'DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'DEEPSEEK_BASE_URL', 'DEEPSEEK_THINKING',
-  'DEEPSEEK_REASONING_EFFORT', 'DEEPSEEK_PRICES',
+  'DEEPSEEK_REASONING_EFFORT', 'DEEPSEEK_FAST_EFFORT', 'DEEPSEEK_DEEP_EFFORT', 'DEEPSEEK_PRICES',
   'KWCR_PROVIDER', 'KWCR_API_KEY', 'KWCR_MODEL', 'KWCR_BASE_URL', 'KWCR_THINKING', 'KWCR_REASONING_EFFORT',
   'KWCR_FAST_MODEL', 'KWCR_FAST_EFFORT', 'KWCR_DEEP_MODEL', 'KWCR_DEEP_EFFORT',
   'KWCR_CUSTOM_PROFILE', 'KWCR_CUSTOM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'KWCR_LANG',
@@ -121,13 +121,15 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
   const readEffort = (key: ConfigKey): Effort | undefined => {
     const value = get(key);
     if (value === undefined || value === 'low' || value === 'high' || value === 'max'
-        || (value === 'medium' && key !== 'DEEPSEEK_REASONING_EFFORT')) return value;
+        || (value === 'medium' && !key.startsWith('DEEPSEEK_'))) return value;
     throw invalid(key);
   };
   const effort = readEffort('KWCR_REASONING_EFFORT') ?? readEffort('DEEPSEEK_REASONING_EFFORT');
   const fastModel = get('KWCR_FAST_MODEL'), deepModel = get('KWCR_DEEP_MODEL');
-  const fastEffort = get('KWCR_FAST_EFFORT') === 'off' ? 'off' : readEffort('KWCR_FAST_EFFORT');
-  const deepEffort = readEffort('KWCR_DEEP_EFFORT');
+  const readFast = (key: 'DEEPSEEK_FAST_EFFORT' | 'KWCR_FAST_EFFORT') => get(key) === 'off' ? 'off' : readEffort(key);
+  const dsFastEffort = readFast('DEEPSEEK_FAST_EFFORT'), dsDeepEffort = readEffort('DEEPSEEK_DEEP_EFFORT');
+  const fastEffort = readFast('KWCR_FAST_EFFORT') ?? (provider === 'deepseek' ? dsFastEffort : undefined);
+  const deepEffort = readEffort('KWCR_DEEP_EFFORT') ?? (provider === 'deepseek' ? dsDeepEffort : undefined);
   const rawPrices = get('DEEPSEEK_PRICES');
   if (thinking !== undefined && thinking !== 'enabled' && thinking !== 'disabled') {
     throw invalid(get('KWCR_THINKING') !== undefined ? 'KWCR_THINKING' : 'DEEPSEEK_THINKING');

@@ -221,6 +221,7 @@ export async function postWithRetry(options: {
   limiter: ReturnType<typeof createRateLimiter>; onAttempts?: (sent: number) => void;
   endpoint: URL; headers: Record<string, string>; body: unknown; apiKey: string;
   fetchImpl: typeof fetch; timeoutMs?: number; maxBytes: number; signal: AbortSignal; maxAttempts: number; idleTimeoutMs?: number;
+  inspectError?: (status: number, response: Response, signal: AbortSignal) => Promise<void>;
   parseStream?: (response: Response, signal: AbortSignal, attempt: number, maxBytes: number, idleMs: number) => Promise<unknown>;
 }) {
   const { limiter, endpoint, headers, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, idleTimeoutMs } = options;
@@ -238,8 +239,11 @@ export async function postWithRetry(options: {
       options.onAttempts?.(attempt);
       const response = await within(fetchImpl(endpoint, { method: 'POST', redirect: 'error', signal: requestSignal, headers, body }), requestSignal);
       if (!response.ok) {
-        void response.body?.cancel().catch(() => {});
         const { status } = response, header = response.headers.get('retry-after');
+        if (options.inspectError) {
+          try { await options.inspectError(status, response, requestSignal); }
+          catch { void response.body?.cancel().catch(() => {}); }
+        } else void response.body?.cancel().catch(() => {});
         wait = status === 429 ? limiter.backoff(header, attempt) : retryDelay(header, attempt);
         throw new ModelError(`Model HTTP ${status}`, attempt, status === 429 || status >= 500);
       }

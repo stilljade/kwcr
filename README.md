@@ -103,10 +103,15 @@ KWCR_PROVIDER=openai KWCR_BASE_URL=http://localhost:YOUR_PORT/v1 KWCR_MODEL=YOUR
 - Environment variables override `~/.kwcr.env` (owner-only `0600` on POSIX) per key. KWCR falls back to `~/.kw-review.env` only if the new file is absent. Keep secrets out of repos, prompts and logs.
 - DeepSeek accepts `KWCR_THINKING` (`enabled` / `disabled`) and `KWCR_REASONING_EFFORT` (`low` / `medium` / `high` / `max`; native DeepSeek maps `medium` to `high`, and `DEEPSEEK_REASONING_EFFORT` accepts `low` / `high` / `max`). Fallbacks are `DEEPSEEK_THINKING` and `DEEPSEEK_REASONING_EFFORT`. The native adapter also accepts `DEEPSEEK_MODEL` and `DEEPSEEK_BASE_URL` when their `KWCR_` equivalents are unset.
 - Anthropic uses SSE streaming with a 180-second idle watchdog, up to three `ephemeral` prompt-cache breakpoints (`system`, last tool, last user block), signed thinking block replay, and `output_config.effort` alongside `thinking.budget_tokens`.
+- Anthropic gateways receive `max` on the first request. If HTTP 400 rejects the effort, KWCR tries `xhigh` only when the gateway lists it, then `high`, then omits `output_config` for `max`. If the gateway rejects the field itself, KWCR drops it at all depths. The client remembers the result across turns and shards. The thinking budget stays at up to 32,768 tokens for `max`, capped at `max_tokens - 1`. Unrelated 400 errors stop immediately.
 
 #### Optional deterministic tiered routing
 
-Leave `KWCR_FAST_*` and `KWCR_DEEP_*` unset to keep single-model execution. When configured, KWCR routes deterministically by existing risk signals in [routing.ts](src/review/routing.ts) and keeps one model across `explore`, `close`, `force` and `repair` within each loop to preserve the KV-cache prefix.
+For one DeepSeek model, select **m → DeepSeek official → Auto effort tiers by risk → Use recommended**. This sets `DEEPSEEK_THINKING=enabled`, `DEEPSEEK_FAST_EFFORT=low`, `DEEPSEEK_REASONING_EFFORT=high` and `DEEPSEEK_DEEP_EFFORT=max`. Screening and low-risk changes use `low`, routine reviews use `high`, and high-risk changes or P0 re-reviews use `max`. Lane 2 light shards always run with thinking off.
+
+Both native tier keys accept `low`, `high` or `max`. Only `DEEPSEEK_FAST_EFFORT` also accepts `off`. Disable either tier to use the primary effort for that review tier, or disable both to restore fixed effort. Custom providers ignore both keys. Switching providers in the menu preserves each profile. Explicit `KWCR_FAST_EFFORT` and `KWCR_DEEP_EFFORT` take precedence over their native counterparts.
+
+When configured, KWCR routes deterministically by existing risk signals in [routing.ts](src/review/routing.ts) and keeps one model across `explore`, `close`, `force` and `repair` within each loop to preserve the KV-cache prefix.
 
 | Tier | Variables | When selected |
 | --- | --- | --- |

@@ -279,6 +279,40 @@ function anthropicWire(messages: readonly CanonicalMessage[], tools: readonly To
   };
 }
 
+async function errorPrefix(response: Response, signal: AbortSignal): Promise<string> {
+  const stream = response.body;
+  if (!stream) return '';
+  const bytes = new Uint8Array(8192);
+  let reader: ReadableStreamBYOBReader | ReadableStreamDefaultReader<Uint8Array>;
+  try { reader = stream.getReader({ mode: 'byob' }); }
+  catch { reader = stream.getReader(); }
+  let size = 0;
+  try {
+    while (size < bytes.length) {
+      const remaining = bytes.length - size;
+      const next = reader instanceof ReadableStreamBYOBReader ? reader.read(new Uint8Array(remaining)) : reader.read();
+      const { done, value } = await within(next, signal);
+      if (done) break;
+      const part = value.subarray(0, remaining);
+      bytes.set(part, size);
+      size += part.length;
+    }
+    return new TextDecoder().decode(bytes.subarray(0, size));
+  } catch { return ''; }
+  finally { void reader.cancel().catch(() => {}); }
+}
+
+function effortRejection(detail: string) {
+  if (/output_config/i.test(detail)
+      && /unknown|unexpected|unrecognized|extra|additional|not permitted|forbidden|\binvalid\b/i.test(detail)
+      && !/invalid_enum_value|reasoning_effort|\benum\b|output_config\.effort/i.test(detail)
+      && (!/\beffort\b/i.test(detail) || /extra_forbidden|extra inputs are not permitted|unknown field/i.test(detail))) {
+    return 'field';
+  }
+  if (/output_config|reasoning_effort|\beffort\b/i.test(detail)
+      || (/invalid_enum_value/i.test(detail) && !/\bmodel\b/i.test(detail))) return 'effort';
+}
+
 export function anthropicClient(config: ClientConfig): ModelClient {
   const limiter = createRateLimiter();
   const fetchImpl = config.fetchImpl ?? fetch, model = config.model ?? customModels.anthropic;
@@ -289,6 +323,8 @@ export function anthropicClient(config: ClientConfig): ModelClient {
   const headers = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', ...(apiKey ? { 'x-api-key': apiKey } : {}) };
   // Preserve signed thinking blocks across tool results without putting them in logs or the public message schema.
   const history: ThinkingHistory = new WeakMap();
+  let maxEffort: 'max' | 'xhigh' | 'high' | 'omit' = 'max';
+  let outputConfig = true;
   const basePath = endpoint.pathname.replace(/\/+$/, '').replace(/\/messages$/, '').replace(/\/+$/, '');
   endpoint.pathname = (basePath || '/v1') + '/messages';
   return {
@@ -301,13 +337,44 @@ export function anthropicClient(config: ClientConfig): ModelClient {
       const thinking = useThinking && budget >= 1024 ? { type: 'enabled', budget_tokens: budget } : undefined;
       const body = {
         model: activeModel, stream: true, ...(system ? { system } : {}), messages: wireMessages, ...(wireTools ? { tools: wireTools } : {}),
-        max_tokens: maxOutputTokens, ...(thinking && { thinking, output_config: { effort: depth ?? 'high' } }),
-        ...(!useThinking ? { temperature: 0 } : {}),
+        max_tokens: maxOutputTokens, thinking, ...(!useThinking ? { temperature: 0 } : {}),
       };
-      const { rawBody, attempt } = await postWithRetry({
-        idleTimeoutMs: config.idleTimeoutMs ?? 180_000, parseStream: readAnthropicStream,
-        limiter, endpoint, headers, body, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, onAttempts,
-      });
+      let rawBody: unknown, attempt = 0, remaining = maxAttempts;
+      for (;;) {
+        const effort = depth === 'max' ? maxEffort : depth ?? 'high';
+        const sendEffort = thinking && outputConfig && effort !== 'omit';
+        let detail = '';
+        try {
+          const result = await postWithRetry({
+            idleTimeoutMs: config.idleTimeoutMs ?? 180_000, parseStream: readAnthropicStream,
+            limiter, endpoint, headers, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts: remaining,
+            body: sendEffort ? { ...body, output_config: { effort } } : body,
+            onAttempts: sent => { if (!attempt || sent) onAttempts?.(attempt + sent); },
+            inspectError: async (status, response, requestSignal) => {
+              if (status === 400 && sendEffort) detail = await errorPrefix(response, requestSignal);
+              else void response.body?.cancel().catch(() => {});
+            },
+          });
+          attempt += result.attempt;
+          rawBody = result.rawBody;
+          break;
+        } catch (error) {
+          if (!(error instanceof ModelError)) throw error;
+          attempt += error.attempts;
+          const failure = attempt === error.attempts ? error : new ModelError(error.message, attempt, error.retryable);
+          if (error.message !== 'Model HTTP 400' || !sendEffort || signal.aborted) throw failure;
+          const rejection = effortRejection(detail);
+          if (!rejection) throw failure;
+          if (rejection === 'field') outputConfig = false;
+          else if (depth !== 'max') throw failure;
+          else if (effort === maxEffort) {
+            const offersXhigh = /["']xhigh["']/i.test(detail.replaceAll('\\"', '"'));
+            if (effort === 'max') maxEffort = offersXhigh ? 'xhigh' : 'high';
+            else maxEffort = effort === 'xhigh' ? 'high' : 'omit';
+          }
+          remaining -= error.attempts - 1;
+        }
+      }
       const parsed = anthropicResponseSchema.safeParse(rawBody);
       if (!parsed.success || parsed.data.stop_reason === null) throw new ModelError('Invalid model response schema', attempt);
       const { content, stop_reason, usage: reported } = parsed.data;
