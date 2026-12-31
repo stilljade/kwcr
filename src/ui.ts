@@ -2,7 +2,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { readFileSync } from 'node:fs';
 import type { RepoSummary } from './repo/scope.js';
 import { allowsKeyless } from './config.js';
-import type { FileDiff, Language } from './types.js';
+import type { Effort, FileDiff, Language } from './types.js';
 import type { BalanceInfo, ClientConfig } from './llm/deepseek.js';
 export { compareBase, probeRepo, probeBases, type RepoSummary } from './repo/scope.js';
 import { displayText } from './security/guard.js';
@@ -75,7 +75,7 @@ export function maskKey(apiKey: string, lang: Language = 'zh'): string {
   return apiKey.length >= 12 ? `${apiKey.slice(0, 3)}****${apiKey.slice(-4)}` : '****';
 }
 
-type Thinking = { thinking?: boolean; effort?: 'low' | 'high' | 'max' };
+type Thinking = { thinking?: boolean; effort?: Effort };
 export function formatThinking(config: Thinking, lang: Language = 'zh') {
   if (config.thinking === false) return lang === 'en' ? 'off' : '关闭';
   return `${lang === 'en' ? 'on' : '开启'} · ${config.effort ?? 'high'}`;

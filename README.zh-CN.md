@@ -99,7 +99,20 @@ KWCR_PROVIDER=openai KWCR_BASE_URL=http://localhost:YOUR_PORT/v1 KWCR_MODEL=YOUR
 - 仅 `openai`（Chat Completions）和 `anthropic`（Messages）支持免密钥调用，限回环地址 `localhost`、`127.0.0.1` 和 `[::1]`。DeepSeek 原生接口需要密钥。远程端点须用 HTTPS 和密钥。
 - `KWCR_API_KEY` 优先级最高，会发往当前配置的端点。各厂商专用密钥只用于对应的官方源。切换服务前先核对目标地址。
 - 环境变量优先于 `~/.kwcr.env` 的同名配置（POSIX 下仅本人可读写，权限 `0600`）。仅在新文件缺失时读取 `~/.kw-review.env`。不要把密钥写入仓库、提示词或日志。
-- DeepSeek 支持 `KWCR_THINKING`（`enabled` / `disabled`）和 `KWCR_REASONING_EFFORT`（`low` / `high` / `max`），未设置时分别读取 `DEEPSEEK_THINKING` 和 `DEEPSEEK_REASONING_EFFORT`。原生适配器还会在对应的 `KWCR_` 变量缺省时读取 `DEEPSEEK_MODEL` 和 `DEEPSEEK_BASE_URL`。其他适配器对推理参数的处理不同。
+- 通用思考配置支持 `KWCR_THINKING`（`enabled` / `disabled`）和 `KWCR_REASONING_EFFORT`（`low` / `medium` / `high` / `max`；DeepSeek 原生接口将 `medium` 映射为 `high`，`DEEPSEEK_REASONING_EFFORT` 仍限 `low` / `high` / `max`）。未设置时分别回退读取 `DEEPSEEK_THINKING` 和 `DEEPSEEK_REASONING_EFFORT`。原生适配器还会在对应的 `KWCR_` 变量缺省时读取 `DEEPSEEK_MODEL` 和 `DEEPSEEK_BASE_URL`。
+- Anthropic 适配器支持 SSE 流式传输（180 秒空闲看门狗）、最多 3 处 `ephemeral` 前缀缓存断点（`system`、末尾工具、末尾用户块）、签名思考块跨轮回传，以及随思考开启发送 `output_config.effort` 与 `thinking.budget_tokens`。
+
+#### 可选确定性三档路由
+
+不配置 `KWCR_FAST_*` 和 `KWCR_DEEP_*` 时保持单模型运行。配置后，KWCR 会按 [routing.ts](src/review/routing.ts) 中的确定性风险信号自动分档，并在单个循环的 `explore`、`close`、`force`、`repair` 全程锁定同一模型以保住 KV-Cache 前缀。
+
+| 档位 | 配置变量 | 命中条件 |
+| --- | --- | --- |
+| `fast` | `KWCR_FAST_MODEL`、`KWCR_FAST_EFFORT`（`off` / `low` / `medium` / `high` / `max`） | 车道 1 快速批筛、车道 2 轻审分片，以及纯 Tier 2 小变更（测试、文档、多语言资源） |
+| `standard` | `KWCR_MODEL`、`KWCR_REASONING_EFFORT`（`low` / `medium` / `high` / `max`） | 常规 Tier 1 业务代码分片与普通小变更 |
+| `deep` | `KWCR_DEEP_MODEL`、`KWCR_DEEP_EFFORT`（`low` / `medium` / `high` / `max`） | Tier 0（SQL/迁移/鉴权/支付/依赖/CI/配置）、高危共享状态并发变更、悬空删除引用、P0 复审或显式 `--deep` |
+
+修改任一档位的模型或思考深度都会使原子断点 `runKey` 自动失效，避免跨档复用。
 
 仅 DeepSeek 原生适配器（`deepseek-flash`）参与实跑评测。OpenAI 兼容和 Anthropic 适配器已通过协议契约和离线边界测试。
 
@@ -157,7 +170,7 @@ npm run test:invariants
 
 - **复审**保留超过 200 条上限的历史阻断项，拒绝只引用无关行的修复结论。本轮有变更文件被跳过或被策略排除时，即使原文件已清理、删除或还原到基线，旧密钥泄漏仍须核验。
 - **输入处理**保证短密钥不破坏协议字段，同级文件名只出现在各分片的随机边界标记内。压缩成单行的 JSON 策略仍生效，纯权限变更仍送审，浅克隆缺少父提交时拒绝判定。
-- **模型适配测试**覆盖以下行为。开启思考时，所有模型都省略 `temperature`。关闭思考后，OpenAI 适配器仍对 `gpt-5`、`gpt-5.*`、`gpt-5-*` 及 `o1`、`o3`、`o4`（含各自带连字符的后缀版本）省略该参数。Anthropic 返回 `pause_turn` 时继续审查。
+- **模型适配测试**覆盖以下行为。开启思考时，所有模型都省略 `temperature`。关闭思考后，OpenAI 适配器仍对 `gpt-5` 至 `gpt-9`（含点号与连字符后缀）及 `o1`、`o3`、`o4`（含带连字符的后缀版本）省略该参数。Anthropic 返回 `pause_turn` 时继续审查。
 
 ### 策略、预算与报告
 
@@ -174,7 +187,7 @@ kwcr check --range main..HEAD --sarif
 - base 侧策略文件格式有误、无法读取或超过 64 KiB 时，审查以退出码 3 结束。
 - `--baseline FILE` 接受 `{ "ignoreIds": [] }` 或历史 JSON 报告。历史报告仅抑制同 ID 且严重度未升高的问题。非密钥问题的 ID 现在包含归一化后的影响锚点代码，升级后请重新生成旧基线并核对手填 ID。
 - `--diagnostics FILE`（上限 2 MiB）突出变更路径的静态诊断信息。`--context FILE`（上限 128 KiB）提供可信背景，供模型交叉核对。`--previous FILE` 接受的历史报告上限为 16 MiB。
-- 审查默认不设总时限。可用 `--max-duration` 指定 10–86,400 秒的整轮时限，所有分片共享。DeepSeek 流式连接连续 180 秒没有收到数据时会触发重试。
+- 审查默认不设总时限。可用 `--max-duration` 指定 10–86,400 秒的整轮时限，所有分片共享。DeepSeek 和 Anthropic 流式连接连续 180 秒没有收到数据时会触发重试。
 - `--max-steps` 取值 1–200，默认 32 步。每个深审分片均使用配置的推理强度和步数上限。循环为提交预留空间，强制提交和格式纠正可能增加请求次数。
 - 单循环或普通分片默认 **600K token**，重型分片（至少 12 个文件或渲染后超过 50,000 字节）默认 **800K**。每批快速筛查最多预留 80K。`--max-tokens`（不小于 20,000 的安全整数）设置**批筛和所有分片共享的总预算**。请求前先预留额度，结束后返还未用部分。缓存明细有效时，预算计入未命中的输入、命中输入的 10%（向上取整）和输出 token。账单单独计算。`read_file` 每次最多返回 600 行、160,000 字节。
 - 两段式收尾尽量保留 KV-Cache 前缀。第一次保留工具列表，要求调用 `submit_review`。失败后只开放 `submit_review` 并关闭思考。提交格式校验失败后，最多进行 3 轮低强度思考纠正。SWR 有一次请求的缓存命中率达到 **99.3%**（91,264 / 91,880 个输入 token），整场为 **94.5%**。命中率随请求变化。

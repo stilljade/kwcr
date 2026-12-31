@@ -613,7 +613,14 @@ test('5. multi-provider config & clients support OpenAI and Anthropic tool loops
   assert.equal(anRequests[0].url, 'https://api.anthropic.com/v1/messages');
   assert.equal(anRequests[0].headers['x-api-key'], 'an-secret-key');
   assert.equal(anRequests[0].headers['anthropic-version'], '2023-06-01');
-  assert.equal(typeof anRequests[0].body.system, 'string');
+  const cache = { type: 'ephemeral' };
+  for (const { body } of anRequests) {
+    assert.match(body.system[0].text, /./);
+    assert.deepEqual(body.system, [{ type: 'text', text: body.system[0].text, cache_control: cache }]);
+    assert.deepEqual(body.tools.at(-1).cache_control, cache);
+    assert.deepEqual(body.messages.at(-1).content.at(-1).cache_control, cache);
+    assert.equal(JSON.stringify(body).match(/"cache_control":/g)?.length, 3);
+  }
   assert(anRequests[0].body.tools.every((tool: any) => 'input_schema' in tool && typeof tool.name === 'string'));
   // Consecutive tool replies + closing user prompt must coalesce into a single 'user' turn so roles strictly alternate.
   const secondMsgs = anRequests[1].body.messages as { role: string; content: { type: string }[] }[];

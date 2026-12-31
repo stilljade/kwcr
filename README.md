@@ -99,7 +99,20 @@ KWCR_PROVIDER=openai KWCR_BASE_URL=http://localhost:YOUR_PORT/v1 KWCR_MODEL=YOUR
 - Only `openai` (Chat Completions) and `anthropic` (Messages) allow keyless access, and only on `localhost`, `127.0.0.1` or `[::1]`. Native DeepSeek requires a key. Remote endpoints require HTTPS and a key.
 - `KWCR_API_KEY` takes priority and goes to the configured endpoint. Vendor keys apply only to the corresponding official origin. Check the destination before changing providers.
 - Environment variables override `~/.kwcr.env` (owner-only `0600` on POSIX) per key. KWCR falls back to `~/.kw-review.env` only if the new file is absent. Keep secrets out of repos, prompts and logs.
-- DeepSeek accepts `KWCR_THINKING` (`enabled` / `disabled`) and `KWCR_REASONING_EFFORT` (`low` / `high` / `max`). Fallbacks are `DEEPSEEK_THINKING` and `DEEPSEEK_REASONING_EFFORT`. The native adapter also accepts `DEEPSEEK_MODEL` and `DEEPSEEK_BASE_URL` when their `KWCR_` equivalents are unset. Other adapters handle reasoning settings differently.
+- DeepSeek accepts `KWCR_THINKING` (`enabled` / `disabled`) and `KWCR_REASONING_EFFORT` (`low` / `medium` / `high` / `max`; native DeepSeek maps `medium` to `high`, and `DEEPSEEK_REASONING_EFFORT` accepts `low` / `high` / `max`). Fallbacks are `DEEPSEEK_THINKING` and `DEEPSEEK_REASONING_EFFORT`. The native adapter also accepts `DEEPSEEK_MODEL` and `DEEPSEEK_BASE_URL` when their `KWCR_` equivalents are unset.
+- Anthropic uses SSE streaming with a 180-second idle watchdog, up to three `ephemeral` prompt-cache breakpoints (`system`, last tool, last user block), signed thinking block replay, and `output_config.effort` alongside `thinking.budget_tokens`.
+
+#### Optional deterministic tiered routing
+
+Leave `KWCR_FAST_*` and `KWCR_DEEP_*` unset to keep single-model execution. When configured, KWCR routes deterministically by existing risk signals in [routing.ts](src/review/routing.ts) and keeps one model across `explore`, `close`, `force` and `repair` within each loop to preserve the KV-cache prefix.
+
+| Tier | Variables | When selected |
+| --- | --- | --- |
+| `fast` | `KWCR_FAST_MODEL`, `KWCR_FAST_EFFORT` (`off` / `low` / `medium` / `high` / `max`) | Lane 1 screening, Lane 2 light shards and pure Tier 2 small diffs (tests, docs, localization) |
+| `standard` | `KWCR_MODEL`, `KWCR_REASONING_EFFORT` (`low` / `medium` / `high` / `max`) | Regular Tier 1 source shards and standard small reviews |
+| `deep` | `KWCR_DEEP_MODEL`, `KWCR_DEEP_EFFORT` (`low` / `medium` / `high` / `max`) | Tier 0 SQL/migrations/auth/billing/config, high-risk shared-state edits, dangling deletions, P0 re-reviews or `--deep` |
+
+Any change to tier models or efforts invalidates the checkpoint `runKey`.
 
 Only native DeepSeek (`deepseek-flash`) ran in the live benchmarks. The OpenAI-compatible and Anthropic adapters passed offline boundary and protocol contract tests.
 
@@ -157,7 +170,7 @@ npm run test:invariants
 
 - **Re-review** keeps prior blockers beyond the first 200 visible and rejects fixes supported only by unrelated lines. If this round skips or excludes a changed file, cleaning, deleting or restoring the original file cannot clear a prior credential leak.
 - **Input handling** protects protocol fields from short-key redaction and encloses sibling file names in each shard’s randomized fence. Compact JSON policies retain their effect. Mode-only changes reach review. Missing parents in shallow clones stop commit review.
-- **Providers** omit `temperature` for every model when thinking is on. With thinking off, the OpenAI adapter still omits it for `gpt-5`, `gpt-5.*`, `gpt-5-*`, and `o1`, `o3` or `o4` with or without a hyphenated suffix. Anthropic `pause_turn` keeps the review running.
+- **Providers** omit `temperature` for every model when thinking is on. With thinking off, the OpenAI adapter still omits it for `gpt-5`–`gpt-9` (exact, dotted or hyphenated) and `o1`, `o3` or `o4` with or without a hyphenated suffix. Anthropic `pause_turn` keeps the review running.
 
 ### Policy, budgets and reports
 
@@ -175,7 +188,7 @@ kwcr check --range main..HEAD --sarif
 - `--baseline FILE` accepts `{ "ignoreIds": [] }` or an earlier JSON report. A report entry can suppress a matching finding only at the same or a lower severity.
   Non-secret IDs now include the normalized impact code. Regenerate older baselines and check explicit IDs after upgrading.
 - `--diagnostics FILE` (up to 2 MiB) highlights diagnostics for changed paths. `--context FILE` (up to 128 KiB) supplies trusted background for corroboration. `--previous FILE` accepts a prior report of up to 16 MiB.
-- Reviews have no default wall-clock limit. `--max-duration` (10–86,400 seconds) sets one deadline shared across shards. DeepSeek retries a stalled stream after 180 seconds without data.
+- Reviews have no default wall-clock limit. `--max-duration` (10–86,400 seconds) sets one deadline shared across shards. DeepSeek and Anthropic retry a stalled stream after 180 seconds without data.
 - `--max-steps` accepts 1–200 and defaults to 32. Each deep review uses the configured effort and step limit. The loop reserves room for submission. Forced submission and validation repairs can add requests.
 - A single loop or standard shard defaults to **600K tokens**. Heavy shards (at least 12 files or over 50,000 rendered bytes) default to **800K**. A screening batch reserves up to 80K. `--max-tokens` (a safe integer of at least 20,000) sets **one shared budget** across screening and all shards. Workers reserve capacity before a request and return the unused balance. With a valid cache breakdown, the budget counts cache misses, 10% of cache hits rounded up and output tokens. This accounting is separate from billing. `read_file` returns at most 600 lines and 160,000 bytes.
 - Two-stage submission preserves the KV-cache prefix. The first closing request keeps the tool list and asks for `submit_review`. If it fails, the fallback offers only `submit_review` and disables thinking. If submission format validation fails, KWCR can attempt up to 3 low-effort repair rounds. One SWR request reached **99.3%** cache hits (91,264 of 91,880 input tokens). The whole review averaged **94.5%**. Hit rates vary.

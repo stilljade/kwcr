@@ -18,7 +18,7 @@ const defaultPrices: Prices = {
 };
 export type ProviderName = 'deepseek' | 'openai' | 'anthropic';
 export type ClientConfig = ModelOverride & {
-  provider?: ProviderName; apiKey: string; model?: string; baseUrl?: string;
+  provider?: ProviderName; apiKey: string; baseUrl?: string;
   prices?: Prices; fetchImpl?: typeof fetch; timeoutMs?: number; idleTimeoutMs?: number; maxResponseBytes?: number;
 };
 const count = z.int().nonnegative();
@@ -86,7 +86,7 @@ export function cleanOutbound<T>(value: T): T {
 
 const oversized = (attempt: number) => new ModelError('Model response exceeded size limit', attempt);
 
-async function* chunks(response: Response, signal: AbortSignal, attempt: number, maxBytes: number, idleMs?: number) {
+export async function* chunks(response: Response, signal: AbortSignal, attempt: number, maxBytes: number, idleMs?: number) {
   const declared = Number(response.headers.get('content-length'));
   if (declared > maxBytes) {
     void response.body?.cancel().catch(() => {});
@@ -147,9 +147,19 @@ const streamFrame = z.object({
   usage: responseSchema.shape.usage,
 });
 
-async function* sseEvents(stream: AsyncIterable<Uint8Array>) {
+export function streamAppender(maxBytes: number, attempt: number) {
+  let payloadBytes = 0;
+  return (current: string, fragment?: string | null) => {
+    if (!fragment) return current;
+    payloadBytes += Buffer.byteLength(fragment);
+    if (payloadBytes > maxBytes) throw oversized(attempt);
+    return current + fragment;
+  };
+}
+
+export async function* sseEvents(stream: AsyncIterable<Uint8Array>) {
   const decoder = new TextDecoder();
-  let partial = '', previousCR = false;
+  let partial = '', event = '', previousCR = false;
   const data: string[] = [];
   for await (const chunk of stream) {
     const text = decoder.decode(chunk, { stream: true });
@@ -160,30 +170,26 @@ async function* sseEvents(stream: AsyncIterable<Uint8Array>) {
     partial = lines.pop()!;
     for (const line of lines) {
       if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
-      else if (!line && data.length) {
-        yield data.join('\n').trim();
+      else if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (!line) {
+        if (data.length) yield { event, data: data.join('\n').trim() };
         data.length = 0;
+        event = '';
       }
     }
   }
   if (partial.startsWith('data:')) data.push(partial.slice(5));
-  if (data.length) yield data.join('\n').trim();
+  if (data.length) yield { event, data: data.join('\n').trim() };
 }
 
 async function readStream(response: Response, signal: AbortSignal, attempt: number, maxBytes: number, idleMs: number) {
   // SSE repeats metadata per token. Bound the wire separately and charge only appended UTF-8 text.
   const wireLimit = maxBytes * 32;
-  let payloadBytes = 0;
-  const append = (current: string, fragment?: string | null) => {
-    if (!fragment) return current;
-    payloadBytes += Buffer.byteLength(fragment);
-    if (payloadBytes > maxBytes) throw oversized(attempt);
-    return current + fragment;
-  };
+  const append = streamAppender(maxBytes, attempt);
   const calls = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
   let content: string | null = null, reasoning: string | undefined;
   let reason: z.infer<typeof finish> | undefined, usage: z.infer<typeof streamFrame>['usage'];
-  for await (const event of sseEvents(chunks(response, signal, attempt, wireLimit, idleMs))) {
+  for await (const { data: event } of sseEvents(chunks(response, signal, attempt, wireLimit, idleMs))) {
     if (!event) continue;
     if (event === '[DONE]') {
       if (!reason) break;
@@ -215,6 +221,7 @@ export async function postWithRetry(options: {
   limiter: ReturnType<typeof createRateLimiter>; onAttempts?: (sent: number) => void;
   endpoint: URL; headers: Record<string, string>; body: unknown; apiKey: string;
   fetchImpl: typeof fetch; timeoutMs?: number; maxBytes: number; signal: AbortSignal; maxAttempts: number; idleTimeoutMs?: number;
+  parseStream?: (response: Response, signal: AbortSignal, attempt: number, maxBytes: number, idleMs: number) => Promise<unknown>;
 }) {
   const { limiter, endpoint, headers, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, idleTimeoutMs } = options;
   options.onAttempts?.(0);
@@ -239,7 +246,7 @@ export async function postWithRetry(options: {
       if (idleTimeoutMs !== undefined && /text\/event-stream/i.test(response.headers.get('content-type') ?? '')) {
         // The idle watchdog takes over for SSE unless the caller set an explicit request deadline.
         if (timeoutMs === undefined) clearTimeout(timer);
-        return { rawBody: await readStream(response, requestSignal, attempt, maxBytes, idleTimeoutMs), attempt };
+        return { rawBody: await (options.parseStream ?? readStream)(response, requestSignal, attempt, maxBytes, idleTimeoutMs), attempt };
       }
       return { rawBody: await readJsonBody(response, requestSignal, attempt, maxBytes), attempt };
     } catch (error) {
@@ -341,11 +348,13 @@ export function deepseek(config: ClientConfig): ModelClient {
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/, '').replace(/\/+$/, '') + '/chat/completions';
   return {
     async complete(messages, tools, signal, maxOutputTokens, maxAttempts = 5, onAttempts, override) {
+      const activeModel = override?.model?.trim() || model;
+      const depth = override?.effort ?? config.effort ?? 'high';
       const useThinking = override?.thinking ?? config.thinking ?? true;
       const body = {
-        model, messages: messages.map(wire), tools, stream: true, stream_options: { include_usage: true }, max_tokens: maxOutputTokens,
+        model: activeModel, messages: messages.map(wire), tools, stream: true, stream_options: { include_usage: true }, max_tokens: maxOutputTokens,
         thinking: { type: useThinking ? 'enabled' : 'disabled' },
-        reasoning_effort: useThinking ? (override?.effort ?? config.effort ?? 'high') : undefined,
+        reasoning_effort: useThinking ? (depth === 'medium' ? 'high' : depth) : undefined,
         temperature: useThinking ? undefined : 0,
       };
       const { rawBody, attempt } = await postWithRetry({
@@ -369,7 +378,7 @@ export function deepseek(config: ClientConfig): ModelClient {
         usage.reasoningTokens = reported.completion_tokens_details?.reasoning_tokens ?? 0;
         usage.unknownBilling = reported.prompt_cache_hit_tokens === undefined || reported.prompt_cache_miss_tokens === undefined;
       }
-      applyBilling(usage, prices, model, 'CNY');
+      applyBilling(usage, prices, activeModel, 'CNY');
       return { stopReason, usage, message: {
         role: 'assistant', content: message.content ?? null, reasoningContent: message.reasoning_content ?? undefined,
         toolCalls: message.tool_calls?.map(call =>

@@ -93,7 +93,10 @@ export type CanonicalMessage = {
 };
 export type ToolDefinition = { type: 'function'; function: { name: string; description: string; parameters: object } };
 export type StopReason = 'stop' | 'tool_calls' | 'length' | 'content_filter' | 'insufficient_system_resource' | 'aborted' | 'pause_turn';
-export type ModelOverride = { thinking?: boolean; effort?: 'low' | 'high' | 'max' };
+export type Effort = 'low' | 'medium' | 'high' | 'max';
+export type ModelOverride = { model?: string; thinking?: boolean; effort?: Effort };
+export type ModelRoute = ModelOverride;
+export type ModelRouting = { fast?: ModelRoute; standard?: ModelRoute; deep?: ModelRoute };
 export interface ModelClient {
   complete(messages: readonly CanonicalMessage[], tools: readonly ToolDefinition[], signal: AbortSignal,
     maxOutputTokens: number, maxAttempts?: number, onAttempts?: (sent: number) => void, override?: ModelOverride):
@@ -104,7 +107,7 @@ export type ReviewOptions = {
   lang?: Language;
   failOn?: 'p0' | 'p1'; context?: string; maxSteps?: number; maxTokens?: number; maxDurationMs?: number;
   shard?: boolean; reReview?: ReReviewInput; diagnostics?: string;
-  deep?: boolean; resume?: boolean; checkpoint?: { repoHash: string; policyHash: string; model: string; protectedDirs?: string[]; secrets?: string[] };
+  routing?: ModelRouting; deep?: boolean; resume?: boolean; checkpoint?: { repoHash: string; policyHash: string; model: string; protectedDirs?: string[]; secrets?: string[] };
 };
 export type ReviewEvent = { stage: 'fingerprint' | 'diff' | 'turn' | 'tool' | 'verifier' | 'shard' | 'final'; detail: unknown };
 export type ReviewResult = {

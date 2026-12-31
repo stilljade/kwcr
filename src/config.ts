@@ -5,7 +5,7 @@ import {
 import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import type { Language, ModelClient } from './types.js';
+import type { Effort, Language, ModelClient, ModelRouting } from './types.js';
 import { deepseek, isLoopbackEndpoint, priceSchema, safeEndpoint, type ClientConfig, type ProviderName } from './llm/deepseek.js';
 import { anthropicClient, openaiClient } from './llm/providers.js';
 
@@ -16,6 +16,7 @@ const configKeys = [
   'DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'DEEPSEEK_BASE_URL', 'DEEPSEEK_THINKING',
   'DEEPSEEK_REASONING_EFFORT', 'DEEPSEEK_PRICES',
   'KWCR_PROVIDER', 'KWCR_API_KEY', 'KWCR_MODEL', 'KWCR_BASE_URL', 'KWCR_THINKING', 'KWCR_REASONING_EFFORT',
+  'KWCR_FAST_MODEL', 'KWCR_FAST_EFFORT', 'KWCR_DEEP_MODEL', 'KWCR_DEEP_EFFORT',
   'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'KWCR_LANG',
 ] as const;
 type ConfigKey = typeof configKeys[number];
@@ -86,7 +87,7 @@ export function allowsKeyless(config: Pick<ClientConfig, 'provider' | 'baseUrl'>
   try { return isLoopbackEndpoint(safeEndpoint(config.baseUrl)); } catch { return false; }
 }
 
-function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint: boolean, locale = get('KWCR_LANG')): ClientConfig & { lang: Language } {
+function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint: boolean, locale = get('KWCR_LANG')): ClientConfig & { lang: Language; routing?: ModelRouting } {
   const lang = get('KWCR_LANG') ?? 'zh';
   const invalid = (key: ConfigKey) => new Error(locale === 'en' ? `Invalid ${key}.` : `${key} 无效。`);
   if (lang !== 'zh' && lang !== 'en') throw invalid('KWCR_LANG');
@@ -96,13 +97,19 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
   }
   const provider: ProviderName = rawProvider ?? 'deepseek';
   const thinking = get('KWCR_THINKING') ?? get('DEEPSEEK_THINKING');
-  const effort = get('KWCR_REASONING_EFFORT') ?? get('DEEPSEEK_REASONING_EFFORT');
+  const readEffort = (key: ConfigKey): Effort | undefined => {
+    const value = get(key);
+    if (value === undefined || value === 'low' || value === 'high' || value === 'max'
+        || (value === 'medium' && key !== 'DEEPSEEK_REASONING_EFFORT')) return value;
+    throw invalid(key);
+  };
+  const effort = readEffort('KWCR_REASONING_EFFORT') ?? readEffort('DEEPSEEK_REASONING_EFFORT');
+  const fastModel = get('KWCR_FAST_MODEL'), deepModel = get('KWCR_DEEP_MODEL');
+  const fastEffort = get('KWCR_FAST_EFFORT') === 'off' ? 'off' : readEffort('KWCR_FAST_EFFORT');
+  const deepEffort = readEffort('KWCR_DEEP_EFFORT');
   const rawPrices = get('DEEPSEEK_PRICES');
   if (thinking !== undefined && thinking !== 'enabled' && thinking !== 'disabled') {
     throw invalid(get('KWCR_THINKING') !== undefined ? 'KWCR_THINKING' : 'DEEPSEEK_THINKING');
-  }
-  if (effort !== undefined && effort !== 'low' && effort !== 'high' && effort !== 'max') {
-    throw invalid(get('KWCR_REASONING_EFFORT') !== undefined ? 'KWCR_REASONING_EFFORT' : 'DEEPSEEK_REASONING_EFFORT');
   }
   let prices;
   try {
@@ -112,6 +119,17 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
   }
   const model = get('KWCR_MODEL') ?? (provider === 'deepseek' ? get('DEEPSEEK_MODEL')
     : provider === 'openai' ? 'gpt-5' : 'claude-sonnet-4-5');
+  const routing: ModelRouting = {};
+  if (fastModel || fastEffort) {
+    routing.fast = { ...(fastModel && { model: fastModel }),
+      ...(fastEffort && fastEffort !== 'off' ? { thinking: true, effort: fastEffort } : { thinking: false }) };
+  }
+  if (deepModel || deepEffort) {
+    routing.deep = { ...(deepModel && { model: deepModel }), thinking: true, ...(deepEffort && { effort: deepEffort }) };
+  }
+  if (routing.fast || routing.deep) {
+    routing.standard = { ...(model && { model }), thinking: thinking !== 'disabled', ...(effort && { effort }) };
+  }
   const baseUrl = get('KWCR_BASE_URL') ?? (provider === 'deepseek' ? get('DEEPSEEK_BASE_URL') : undefined);
   let official = baseUrl === undefined;
   if (baseUrl !== undefined) {
@@ -119,6 +137,7 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
     catch { if (validateEndpoint) throw new Error(messages(locale).endpoint); }
   }
   return {
+    ...(routing.standard && { routing }),
     ...(rawProvider ? { provider } : {}),
     lang, apiKey: get('KWCR_API_KEY') ?? (official ? get(vendorKeys[provider]) : undefined) ?? '', model, baseUrl, thinking: thinking !== 'disabled', effort, prices,
   };
@@ -171,6 +190,12 @@ function writeConfig(updates: Readonly<Record<string, string | undefined>>, file
   verifyDirectory(parent, m);
   const existing = readConfig(target, m);
   const values = { ...(existing ?? (target === configPath() ? readConfig(legacyPath(), m) : undefined)) };
+  if (updates.DEEPSEEK_MODEL && Object.hasOwn(updates, 'KWCR_PROVIDER') && updates.KWCR_PROVIDER === undefined
+      && values.KWCR_PROVIDER && values.KWCR_PROVIDER !== 'deepseek') {
+    for (const key of ['KWCR_THINKING', 'KWCR_REASONING_EFFORT', 'KWCR_FAST_MODEL', 'KWCR_FAST_EFFORT', 'KWCR_DEEP_MODEL', 'KWCR_DEEP_EFFORT'] as const) {
+      delete values[key];
+    }
+  }
   for (const [key, raw] of Object.entries(updates)) {
     if (!isKey(key)) throw new Error(m.update);
     if (raw === undefined) {
@@ -206,6 +231,11 @@ function writeConfig(updates: Readonly<Record<string, string | undefined>>, file
   } finally {
     if (created) unlinkSync(temp);
   }
+}
+
+export function checkpointModel(config: ReturnType<typeof loadConfig>): string {
+  const { provider, model, baseUrl, thinking, effort, routing } = config;
+  return JSON.stringify([provider ?? 'deepseek', model ?? 'deepseek-flash', baseUrl, thinking, effort, ...(routing ? [routing] : [])]);
 }
 
 export function configuredModel(config: ClientConfig): ModelClient {

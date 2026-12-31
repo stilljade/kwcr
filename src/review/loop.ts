@@ -6,7 +6,7 @@ import { collectSiblingOutline, collectSymbolHints, optionalDiff, riskTier } fro
 export { riskTier };
 import { renderDiff } from '../repo/diff.js';
 import { redactPayload, redactText, sanitizeOutbound } from '../security/guard.js';
-import { changesSharedState } from './triage.js';
+import { changesSharedState, selectReviewRoute } from './routing.js';
 import { closeInstruction, fence, fingerprint, sharedStateCheck, systemPrompt } from './prompt.js';
 import { executeShardedReview, exceedsShardThreshold, sizeCheckedDiffs } from './shard.js';
 import { covers, definitions as standardDefinitions, diffEvidence, prepare, toolError, type Ledger, type Submission } from './tools.js';
@@ -130,7 +130,6 @@ export async function runSingleReview(
   const focus = internal?.focus, light = internal?.singleShotNoTools === true;
   const tools = prior ? reReviewDefinitions : standardDefinitions;
   const submitOnly = tools.filter(t => t.function.name === 'submit_review');
-  const forcedModel: ModelOverride = light ? { thinking: false } : { ...internal?.modelOverride, thinking: false };
   const closingOutput = 16_384;
   const maxOutput = Math.min(65_536, Math.max(closingOutput, Math.floor(maxTokens * 0.25)));
   const reserveOutput = Math.min(16_384, Math.max(closingOutput, Math.floor(maxTokens * 0.15)));
@@ -155,6 +154,10 @@ export async function runSingleReview(
     if (!valid) throw new Error('Invalid review budget');
     if (!internal?.precomputedFiles) checkBudget();
     const files = internal?.precomputedFiles ?? await source.diff(signal);
+    const activeOverride = internal?.modelOverride ?? (options.routing && !light ? selectReviewRoute(files, options).override : undefined);
+    const forcedModel: ModelOverride = light
+      ? { ...(activeOverride?.model && { model: activeOverride.model }), thinking: false }
+      : { ...activeOverride, thinking: false };
     coverage = files.map(({ path, status }) => ({ path, status }));
     snapshot = focus?.all ?? files;
     checkBudget();
@@ -259,7 +262,7 @@ export async function runSingleReview(
       stageDelivery();
       const before = usage.requests;
       const override: ModelOverride | undefined = phase === 'repair' && lastSubmitError
-        ? { ...internal?.modelOverride, thinking: true, effort: 'low' } : forced ? forcedModel : internal?.modelOverride;
+        ? { ...activeOverride, thinking: true, effort: 'low' } : forced ? forcedModel : activeOverride;
       const turn = await requestTurn(usage, model, messages, forced ? submitOnly : tools, signal, output, attempts, override)
         .catch(error => { spent += (usage.requests - before) * (raw + output); throw error; });
       const billed = turn.usage, split = validCacheSplit(billed);

@@ -2,17 +2,13 @@ import { posix } from 'node:path';
 import { z } from 'zod';
 import { emptyUsage } from '../llm/deepseek.js';
 import { renderDiff } from '../repo/diff.js';
-import { declaredNames, riskTier } from '../repo/symbols.js';
+import { declaredNames } from '../repo/symbols.js';
 import { redactPayload, sanitizeOutbound } from '../security/guard.js';
 import type { FileDiff, ModelClient, ReviewOptions, ToolDefinition } from '../types.js';
+import { routeForTriage } from './routing.js';
+export { changesSharedState, highRisk } from './routing.js';
 import { fence } from './prompt.js';
 import { chargedTokens, inputEstimate, requestTurn } from './protocol.js';
-
-const invariants = /mutex|semaphore|\batomic(?:s|_\w+)?\b|synchronized|CompareAndSwap|WeakKeyDictionary|WeakMap|WeakRef|WeakSet|postponed|__annotations__/i;
-const critical = /billing|payment|ledger|wallet|oauth|jwt|authz|authn|proguard|CREATE\s+INDEX|ALTER\s+TABLE|DROP\s+COLUMN/i;
-export const changesSharedState = (file: FileDiff) => file.lines.some(row => row.kind !== '=' && (invariants.test(row.text) || /\bAtomic[A-Z]\w*/.test(row.text)));
-export const highRisk = (file: FileDiff, dangling = false) => riskTier(file.path) === 0 || (file.deleted && dangling)
-  || changesSharedState(file) || file.lines.some(row => row.kind !== '=' && critical.test(row.text));
 
 const nonCode = /\/\/.*|#.*|\/\*.*?(?:\*\/|$)|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|`(?:\\.|[^`\\])*`?/g;
 export function referenceGraph(files: FileDiff[], symbolsOnly = false) {
@@ -82,7 +78,7 @@ export async function screen(files: FileDiff[], model: ModelClient, options: Rev
   if (output < 1) return { usage, spent };
   try {
     const attempts = Math.min(2, Math.max(1, Math.floor(limit / Math.max(1, input + output))));
-    const turn = await requestTurn(usage, model, messages, tools, signal, output, attempts, { thinking: false });
+    const turn = await requestTurn(usage, model, messages, tools, signal, output, attempts, routeForTriage(options.routing));
     spent = chargedTokens(turn.usage, input, output) + Math.max(0, usage.requests - 1) * (input + output);
     const calls = turn.message.toolCalls;
     if (turn.message.role === 'assistant' && turn.stopReason === 'tool_calls' && calls?.length === 1 && calls[0].name === 'submit_triage' && calls[0].id?.trim()) {

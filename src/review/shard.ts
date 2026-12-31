@@ -10,7 +10,8 @@ import { fingerprint } from './prompt.js';
 import { mergeUsage } from './protocol.js';
 import { finishReReview, headLookup, inspectPriorSecrets, redactReview, type ResolutionDraft } from './rereview.js';
 import { toolError, type Evidence, type Ledger } from './tools.js';
-import { highRisk, referenceGraph, screen, type Decision } from './triage.js';
+import { highRisk, routeForLightShard, selectReviewRoute } from './routing.js';
+import { referenceGraph, screen, type Decision } from './triage.js';
 import { deduplicate, localFindings } from './verify.js';
 
 const shardBytes = (tier: Tier) => tier === 2 ? 140_000 : 70_000;
@@ -298,6 +299,7 @@ export async function executeShardedReview(
     event({ stage: 'diff', detail: { shards: shards.length, files: files.map(({ path, status }) => ({ path, status })), localFindings: findings.length } });
     const broadcast = new Set<string>();
     const siblings = bulk ? rest.map(i => i.file.path) : files.map(f => f.path);
+    const danglingPaths = new Set(deletions.filter(d => d.danglingRefs.length).map(d => d.path));
     const owners = new Map(shards.flatMap((shard, i) => shard.files.map(f => [f.path, i] as const)));
     for (const [i, shard] of shards.entries()) for (const f of shard.files) if (f.oldPath && !owners.has(f.oldPath)) owners.set(f.oldPath, i);
     await schedule(shards, 8, async ({ files: subset, tier }, index, limit) => {
@@ -312,6 +314,9 @@ export async function executeShardedReview(
         const neighbors = new Set(subset.flatMap(f => [...(graph.get(f.path) ?? [])]));
         const siblingPaths = tier === 2 && bulk ? [] : [...new Set([...neighbors, ...siblings])].filter(p => !paths.has(p)).slice(0, 200).map(p => redactText(sanitizeOutbound(p)));
         const priorFindings = prior?.priorFindings.filter(p => (owners.get(p.triggerAnchor.path) ?? owners.get(p.impactAnchor.path) ?? 0) === index);
+        const reReview = prior ? { ...prior, priorFindings: priorFindings! } : undefined;
+        const modelOverride = tier === 2 ? routeForLightShard(options.routing)
+          : selectReviewRoute(subset, { ...options, reReview }, danglingPaths).override;
         const shardSource: SourceView = { ...source, limitations: [], read, diff: async () => subset, checkFreshness: async () => true };
         const shardEmit = (ev: ReviewEvent) => {
           if (!['turn', 'tool', 'verifier'].includes(ev.stage)) return;
@@ -322,8 +327,8 @@ export async function executeShardedReview(
         const result = await runSingleReview(shardSource, model, { ...options, shard: false,
           ...(tier === 2 && bulk && { context: [lightReview, options.context].filter(Boolean).join('\n') }),
           maxSteps, maxDurationMs: maxDurationMs === undefined ? undefined : Math.max(1, deadline - Date.now()),
-          ...(prior && { reReview: { ...prior, priorFindings: priorFindings! } }) }, shardEmit, signal, {
-          skipLocal: true, precomputedFiles: subset, allDiffFiles: focus?.all ?? files, precomputedFingerprintPaths: fpPaths,
+          reReview }, shardEmit, signal, {
+          modelOverride, skipLocal: true, precomputedFiles: subset, allDiffFiles: focus?.all ?? files, precomputedFingerprintPaths: fpPaths,
           shardLimit: limit, sharedBudget: options.maxTokens !== undefined, singleShotNoTools: tier === 2, forceReview: tier !== 2, siblingPaths,
           danglingRefs: deletions.filter(d => paths.has(d.path)).flatMap(d => d.danglingRefs),
           suspects: subset.filter(f => suspects.has(f.path)).map(f => ({ path: f.path, reason: suspects.get(f.path)! })),

@@ -1,0 +1,340 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { runKey } from '../src/checkpoint.js';
+import { checkpointModel, loadConfig, saveConfig } from '../src/config.js';
+import { cycleThinking, selectAction } from '../src/interactive.js';
+import { deepseek, emptyUsage } from '../src/llm/deepseek.js';
+import { ModelError } from '../src/llm/errors.js';
+import { anthropicClient, openaiClient } from '../src/llm/providers.js';
+import { review } from '../src/review/loop.js';
+import { routeForLightShard, routeForTriage, selectReviewRoute } from '../src/review/routing.js';
+import type { CanonicalMessage, FileDiff, ModelClient, ModelOverride, ModelRouting, PriorFinding, SourceView, ToolDefinition } from '../src/types.js';
+
+const signal = new AbortController().signal;
+const headers = { 'content-type': 'text/event-stream; charset=utf-8' };
+const frame = (type: string, fields = {}, named = false) => named
+  ? 'event: ' + type + '\r\ndata: ' + JSON.stringify(fields) + '\r\n\r\n'
+  : 'data: ' + JSON.stringify({ type, ...fields }) + '\n\n';
+const block = (index: number, content_block: object, ...deltas: object[]) => [
+  frame('content_block_start', { index, content_block }, true),
+  ...deltas.map(delta => frame('content_block_delta', { index, delta })),
+  frame('content_block_stop', { index }),
+].join('');
+const end = frame('message_delta', { delta: { stop_reason: 'end_turn' } }) + frame('message_stop', {}, true);
+const ping = frame('ping');
+const tools: ToolDefinition[] = ['read_file', 'search_code'].map(name => ({
+  type: 'function', function: { name, description: name, parameters: { type: 'object' } },
+}));
+const prompt: CanonicalMessage[] = [{ role: 'system', content: 'review' }, { role: 'user', content: 'start' }];
+const signed = { type: 'thinking', thinking: 'initial分析', signature: 'signed' };
+const redacted = { type: 'redacted_thinking', data: 'opaque' };
+const price = { hit: 1, miss: 2, output: 3 };
+
+test('Anthropic SSE assembles indexed blocks, bills cumulative usage and replays signed history with three cache points', async () => {
+  const data = frame('message_start', { message: { usage: {
+    input_tokens: 10, output_tokens: 1, cache_read_input_tokens: 20, cache_creation_input_tokens: 5,
+  } } }, true) + ping
+    + block(0, { type: 'thinking', thinking: 'initial', signature: 's' },
+      { type: 'thinking_delta', thinking: '分析' }, { type: 'signature_delta', signature: 'ig' }, { type: 'signature_delta', signature: 'ned' })
+    + block(1, redacted)
+    + block(2, { type: 'text', text: 'a' }, { type: 'text_delta', text: 'b' }, { type: 'text_delta', text: 'c' })
+    + block(4, { type: 'tool_use', name: 'search_code', id: 'b' }, { type: 'input_json_delta', partial_json: '{"query":"x"}' })
+    + block(3, { type: 'tool_use', name: 'read_file', id: 'a', input: {} },
+      { type: 'input_json_delta', partial_json: '{"path":' }, { type: 'input_json_delta', partial_json: '"a.ts"}' })
+    + block(5, { type: 'tool_use', name: 'read_file', id: 'c', input: { path: 'c.ts' } }, { type: 'input_json_delta', partial_json: ' ' })
+    + frame('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 7 } })
+    + frame('message_delta', { delta: { stop_reason: null }, usage: { output_tokens: 9 } }) + frame('message_stop', {}, true);
+  const bodies: Record<string, any>[] = [];
+  const client = anthropicClient({ apiKey: randomUUID(), prices: { 'claude-opus-4-5': price }, fetchImpl: async (_, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    if (bodies.length > 1) return Response.json({ stop_reason: 'end_turn', content: [signed, redacted] });
+    return new Response(new ReadableStream({ start(controller) {
+      for (const byte of Buffer.from(data)) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    } }), { headers });
+  } });
+  const model = 'claude-opus-4-5';
+  const first = await client.complete(prompt, tools, signal, 8192, 1, undefined, { model: ' ' + model + ' ', effort: 'medium' });
+  assert.equal(first.stopReason, 'tool_calls');
+  assert.deepEqual(first.message, { role: 'assistant', reasoningContent: signed.thinking, content: 'abc', toolCalls: [
+    { id: 'a', name: 'read_file', arguments: '{"path":"a.ts"}' },
+    { id: 'b', name: 'search_code', arguments: '{"query":"x"}' },
+    { id: 'c', name: 'read_file', arguments: '{"path":"c.ts"}' },
+  ] });
+  assert.deepEqual(first.usage, { ...emptyUsage(), requests: 1, promptTokens: 35, cacheHitTokens: 20, cacheMissTokens: 15,
+    completionTokens: 9, estimatedCostUsd: 77 / 1e6 });
+  const history: CanonicalMessage[] = [...prompt, first.message, ...['a', 'b', 'c'].map(toolCallId =>
+    ({ role: 'tool' as const, toolCallId, content: 'ok' })), { role: 'user', content: '' }];
+  const second = await client.complete(history, tools, signal, 8192, 1, undefined, { model, thinking: false });
+  await client.complete([...history, second.message, { role: 'user', content: 'next' }], [], signal, 8192, 1);
+  assert.equal(bodies[0].model, model);
+  assert.equal(bodies[0].stream, true);
+  assert.deepEqual(bodies[0].thinking, { type: 'enabled', budget_tokens: 4096 });
+  assert.deepEqual(bodies[0].output_config, { effort: 'medium' });
+  assert.equal(bodies[1].temperature, 0);
+  assert(!('thinking' in bodies[1]) && !('output_config' in bodies[1]));
+  assert.deepEqual(bodies[1].messages[1].content.slice(0, 2), [signed, redacted]);
+  assert.deepEqual(bodies[2].messages.at(-2).content, [signed, redacted]);
+  const cache_control = { type: 'ephemeral' };
+  assert.deepEqual(bodies[1].system, [{ type: 'text', text: 'review', cache_control }]);
+  assert.deepEqual(bodies[1].tools[1].cache_control, cache_control);
+  assert.deepEqual(bodies[1].messages.at(-1).content[2], { type: 'tool_result', tool_use_id: 'c', content: 'ok', cache_control });
+  assert.equal(JSON.stringify(bodies[1]).match(/"cache_control":/g)?.length, 3);
+});
+
+test('Anthropic active streams outlive the default request deadline, observe external abort, idle expiry and explicit timeout', async t => {
+  const scheduled: number[] = [], schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback: () => void, ms: number) => {
+    scheduled.push(ms);
+    return schedule(callback, ms === 600_000 ? 1 : ms);
+  });
+  let body: ReadableStreamDefaultController<Uint8Array>, cancellations = 0;
+  const config = { apiKey: randomUUID(), fetchImpl: async () => new Response(new ReadableStream({
+    start(controller) { body = controller; controller.enqueue(Buffer.from(ping)); },
+    cancel() { cancellations++; },
+  }), { headers }) };
+  const client = anthropicClient(config);
+  const live = client.complete([], [], signal, 128, 1);
+  await delay(10);
+  assert.deepEqual(scheduled, [600_000, 180_000]);
+  body!.enqueue(Buffer.from(ping + end));
+  assert.equal((await live).stopReason, 'stop');
+  const controller = new AbortController();
+  const cancelled = assert.rejects(client.complete([], [], controller.signal, 128, 1), /request interrupted/);
+  await delay(10);
+  controller.abort();
+  await cancelled;
+  await assert.rejects(anthropicClient({ ...config, idleTimeoutMs: 1 }).complete([], [], signal, 128, 1), /stream interrupted/);
+  await assert.rejects(anthropicClient({ ...config, timeoutMs: 1 }).complete([], [], signal, 128, 1), /timed out/);
+  assert.equal(cancellations, 4);
+});
+
+test('Anthropic rejects incomplete streams and malformed tools, limits UTF-8 and wire bytes and retries transient errors only', async () => {
+  const error = (type: string) => frame('error', { error: { type } });
+  const invalid = block(0, { type: 'tool_use', id: 'a', name: 'read_file' }, { type: 'input_json_delta', partial_json: '{' });
+  const mismatched = block(0, { type: 'text' }, { type: 'input_json_delta', partial_json: '{}' });
+  const run = (data: string, maxResponseBytes?: number) => anthropicClient({ apiKey: randomUUID(), maxResponseBytes,
+    fetchImpl: async () => new Response(data, { headers }) }).complete([], [], signal, 1024, 1);
+  for (const data of [ping, frame('message_stop'), frame('message_delta', { delta: { stop_reason: 'end_turn' } }), invalid + end, mismatched + end, 'data: {\n\n']) {
+    await assert.rejects(run(data), { message: 'Model stream interrupted', retryable: true, attempts: 1 });
+  }
+  for (const type of ['overloaded_error', 'rate_limit_error', 'api_error', 'invalid_request_error']) {
+    await assert.rejects(run(error(type)), e => e instanceof ModelError && e.retryable === (type !== 'invalid_request_error'));
+  }
+  const text = block(0, { type: 'text' }, { type: 'text_delta', text: '中'.repeat(12) }) + end;
+  assert.equal((await run(text, 36)).message.content, '中'.repeat(12));
+  for (const data of [text, ping.repeat(60) + end]) await assert.rejects(run(data, 35), /size limit/);
+  let attempts = 0;
+  const client = anthropicClient({ apiKey: randomUUID(), fetchImpl: async () => new Response(attempts++ ? end : error('overloaded_error'), { headers }) });
+  assert.equal((await client.complete([], [], signal, 128, 2)).usage.requests, 2);
+});
+
+test('DeepSeek and OpenAI use the selected model for effort, temperature and price on the same client', async () => {
+  for (const create of [deepseek, openaiClient]) {
+    const bodies: Record<string, any>[] = [];
+    const model = create === deepseek ? 'deepseek-v4-pro' : 'gpt-6';
+    const fetchImpl: typeof fetch = async (_, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'done' } }],
+        usage: { prompt_tokens: 10, prompt_cache_hit_tokens: 3, prompt_cache_miss_tokens: 7, completion_tokens: 4 } });
+    };
+    const client = create({ apiKey: randomUUID(), model: create === deepseek ? 'deepseek-flash' : 'gpt-4o', prices: { [model]: price }, fetchImpl });
+    const turn = await client.complete([], [], signal, 1024, 1, undefined, { model, effort: 'medium' });
+    assert.equal(bodies[0].model, model);
+    assert.equal(bodies[0].reasoning_effort, create === deepseek ? 'high' : 'medium');
+    assert.equal(turn.usage.estimatedCostCny ?? turn.usage.estimatedCostUsd, 29 / 1e6);
+    if (create === deepseek) continue;
+    for (const name of ['gpt-9.1', 'o3-mini', '   ']) await client.complete([], [], signal, 1024, 1, undefined, { model: name, thinking: false });
+    assert.deepEqual(bodies.slice(1).map(b => b.temperature), [undefined, undefined, 0]);
+    assert.equal(bodies.at(-1)?.model, 'gpt-4o');
+    await client.complete([], [], signal, 1024, 1, undefined, { model, effort: 'max' });
+    assert.equal(bodies.at(-1)?.reasoning_effort, 'high');
+    await openaiClient({ apiKey: '', baseUrl: 'http://localhost', fetchImpl }).complete([], [], signal, 1024, 1, undefined, { model, effort: 'medium' });
+    assert(!('reasoning_effort' in bodies.at(-1)!));
+  }
+});
+
+const routing = {
+  fast: { model: 'gpt-5-nano', thinking: true, effort: 'low' },
+  standard: { model: 'gpt-5-mini', thinking: true, effort: 'medium' },
+  deep: { model: 'gpt-5', thinking: true, effort: 'max' },
+} satisfies ModelRouting;
+
+test('optional tiers round-trip, reject invalid effort and invalidate checkpoints independently', t => {
+  const root = mkdtempSync(join(tmpdir(), 'kwcr-routing-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, 'settings');
+  const config = (env: NodeJS.ProcessEnv) => loadConfig(path, env);
+  const standard = { KWCR_PROVIDER: 'openai', KWCR_MODEL: routing.standard.model, KWCR_REASONING_EFFORT: 'medium' };
+  assert.equal(config(standard).routing, undefined);
+  assert.equal(checkpointModel(config(standard)), JSON.stringify(['openai', routing.standard.model, undefined, true, 'medium']));
+  assert.equal(checkpointModel(config({})), JSON.stringify(['deepseek', 'deepseek-flash', undefined, true, undefined]));
+  assert.equal(config(standard).effort, 'medium');
+  for (const [key, value] of Object.entries({ KWCR_FAST_EFFORT: 'quick', KWCR_DEEP_EFFORT: 'off',
+    KWCR_REASONING_EFFORT: 'off', DEEPSEEK_REASONING_EFFORT: 'medium' })) {
+    assert.throws(() => config({ [key]: value }), new RegExp(key));
+  }
+  assert.deepEqual(config({ KWCR_FAST_MODEL: routing.fast.model }).routing, {
+    fast: { model: routing.fast.model, thinking: false }, standard: { thinking: true },
+  });
+  assert.deepEqual(config({ KWCR_FAST_EFFORT: 'off', KWCR_THINKING: 'disabled' }).routing, {
+    fast: { thinking: false }, standard: { thinking: false },
+  });
+  assert.deepEqual(config({ KWCR_DEEP_EFFORT: 'medium' }).routing, {
+    deep: { thinking: true, effort: 'medium' }, standard: { thinking: true },
+  });
+  saveConfig({ ...standard, KWCR_FAST_MODEL: routing.fast.model, KWCR_FAST_EFFORT: 'low',
+    KWCR_DEEP_MODEL: routing.deep.model, KWCR_DEEP_EFFORT: 'max' }, path);
+  assert.deepEqual(config({}).routing, routing);
+  const key = (env: NodeJS.ProcessEnv) => runKey([], {
+    checkpoint: { repoHash: 'a'.repeat(16), policyHash: 'policy', model: checkpointModel(config(env)) },
+  });
+  const keys = [key({}), ...['KWCR_FAST_MODEL', 'KWCR_DEEP_MODEL', 'KWCR_MODEL'].map(name => key({ [name]: 'gpt-4o' })),
+    ...['KWCR_FAST_EFFORT', 'KWCR_DEEP_EFFORT', 'KWCR_REASONING_EFFORT'].map(name => key({ [name]: 'high' }))];
+  assert.equal(new Set(keys).size, keys.length);
+});
+
+test('OpenAI and Anthropic menus persist medium immediately and cycle through all five levels', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'kwcr-presets-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const provider of ['openai', 'anthropic'] as const) {
+    const path = join(root, provider), reload = () => loadConfig(path, {});
+    saveConfig({ KWCR_PROVIDER: provider, KWCR_BASE_URL: 'http://localhost', KWCR_LANG: 'en',
+      KWCR_THINKING: 'disabled', KWCR_REASONING_EFFORT: 'max' }, path);
+    const answers = ['7', '2', 'q'], output: string[] = [];
+    await selectAction(reload(), async () => { assert(answers.length); return answers.shift()!; },
+      changes => saveConfig(changes, path), { reload, write: text => output.push(text) });
+    assert.equal(reload().effort, 'medium');
+    assert.equal(reload().thinking, true);
+    assert.match(output.join(''), /High[\s\S]*Medium[\s\S]*Max[\s\S]*Low[\s\S]*Off[\s\S]*on · medium/);
+    assert.equal(cycleThinking({ provider, effort: 'low' }, 1), 'medium');
+    assert.equal(cycleThinking(reload(), 1), 'high');
+    saveConfig({ KWCR_FAST_MODEL: routing.fast.model, KWCR_DEEP_MODEL: routing.deep.model, DEEPSEEK_REASONING_EFFORT: 'low' }, path);
+    const back = ['6', '1', 'q'];
+    await selectAction(reload(), async () => { assert(back.length); return back.shift()!; }, changes => saveConfig(changes, path), { reload });
+    assert.equal(reload().provider, undefined);
+    assert.equal(reload().effort, 'low');
+    assert.equal(reload().routing, undefined);
+  }
+});
+
+const file = (path: string, text = 'value = 1'): FileDiff => ({
+  path, status: 'checked', deleted: false, lines: [{ kind: '+', head: 1, text }],
+});
+const view = (files: FileDiff[]): SourceView => ({
+  limitations: [], diff: async () => files, checkFreshness: async () => true, listFingerprintPaths: async () => files.map(f => f.path),
+  read: async path => files.find(f => f.path === path)!.lines[0].text,
+  search: async () => ({ matches: [], totalMatches: 0, unavailablePaths: [], truncated: false, searchedScope: { side: 'head' } }),
+});
+const answer = { findings: [], summary: 'ok' };
+const submit = (input: object = answer, name = 'submit_review') => ({
+  stopReason: 'tool_calls' as const, message: { role: 'assistant' as const, content: null,
+    toolCalls: [{ id: 'call', name, arguments: JSON.stringify(input) }] },
+  usage: { ...emptyUsage(), requests: 1, promptTokens: 100, completionTokens: 10 },
+});
+const source = file('src/main.ts'), sql = file('db.sql'), tail = file('locales/en.json'), lock = file('sync/item.ts', 'new WeakMap()');
+
+test('route precedence ignores skipped files, respects prior findings and dangling deletions, and preserves single-model defaults', () => {
+  assert.deepEqual(routeForTriage(), { thinking: false });
+  assert.equal(routeForLightShard(), undefined);
+  assert.deepEqual(routeForTriage(routing), routing.fast);
+  assert.deepEqual(routeForLightShard(routing), { model: routing.fast.model, thinking: false });
+  assert.deepEqual(selectReviewRoute([sql], {}), { tier: 'deep', override: undefined });
+  assert.deepEqual(selectReviewRoute([tail, { ...sql, status: 'skipped_binary' }], { routing }), { tier: 'fast', override: routing.fast });
+  assert.equal(selectReviewRoute([], { routing }).tier, 'standard');
+  assert.equal(selectReviewRoute([{ ...source, deleted: true }], { routing }, new Set([source.path])).tier, 'deep');
+  const anchor = { path: tail.path, side: 'head' as const, startLine: 1, endLine: 1 };
+  for (const severity of ['P0', 'P1'] as const) {
+    const prior: PriorFinding = { id: 'f', category: 'logic_null_bounds', severity, symbolOrKey: 'f', triggerAnchor: anchor, impactAnchor: anchor };
+    const route = selectReviewRoute([tail], { routing, reReview: { strategy: 'full_with_prior', priorFindings: [prior] } });
+    assert.equal(route.tier, severity === 'P0' ? 'deep' : 'standard');
+  }
+  for (const f of [tail, sql]) assert.deepEqual(selectReviewRoute([f], {
+    routing: { standard: { model: undefined, thinking: false, effort: undefined } },
+  }).override, { thinking: false });
+});
+
+test('small reviews select a single tier from the entire checked diff', async () => {
+  for (const [files, expected] of [
+    [[tail], routing.fast], [[source], routing.standard], [[tail, source], routing.standard],
+    [[source, sql], routing.deep], [[source, lock], routing.deep],
+  ] as const) {
+    const calls: (ModelOverride | undefined)[] = [];
+    const result = await review(view([...files]), { complete: async (...args) => { calls.push(args[6]); return submit(); } }, { routing });
+    assert.equal(result.status, 'COMPLETE');
+    assert.deepEqual(calls, [expected]);
+  }
+});
+
+test('large mixed diffs route screening, light, regular and high-risk shards separately, deep bypasses code screening', async () => {
+  const files = [...Array.from({ length: 45 }, (_, i) => file('app/item' + i + '.ts')), sql, file('auth/check.ts'), lock, tail];
+  for (const deep of [false, true]) {
+    const calls = new Map<string, ModelOverride | undefined>(), screens: (ModelOverride | undefined)[] = [];
+    const model: ModelClient = { async complete(messages, definitions, _signal, _limit, _tries, _sent, override) {
+      const data = JSON.parse(messages[1].content!.split(/<UNTRUSTED-[a-f0-9]+>\n/)[1].split('\n')[0]);
+      if (definitions[0].function.name === 'submit_triage') {
+        screens.push(override);
+        return submit({ clean: [], suspects: data.files.map(({ path }: FileDiff) => ({ path, reason: 'inspect' })) }, 'submit_triage');
+      }
+      for (const f of data.initial) calls.set(f.path, override);
+      return submit();
+    } };
+    const result = await review(view(files), model, { routing, deep });
+    assert.equal(result.status, 'COMPLETE', result.limitations.join());
+    assert.equal(screens.length > 0, !deep);
+    for (const screen of screens) assert.deepEqual(screen, routing.fast);
+    assert.equal(calls.size, files.length);
+    assert.deepEqual(calls.get(tail.path), { model: routing.fast.model, thinking: false });
+    for (const path of [sql.path, 'auth/check.ts', lock.path]) assert.deepEqual(calls.get(path), routing.deep);
+    assert.deepEqual(calls.get('app/item0.ts'), deep ? routing.deep : routing.standard);
+    if (deep) for (const f of files.slice(0, -1)) assert.deepEqual(calls.get(f.path), routing.deep);
+  }
+});
+
+test('explore, close, force and repair keep the model and its price while changing effort', async () => {
+  const bodies: Record<string, any>[] = [];
+  const client = openaiClient({ apiKey: randomUUID(), model: routing.standard.model, prices: { [routing.deep.model]: price },
+    fetchImpl: async (_, init) => {
+      const n = bodies.push(JSON.parse(String(init?.body)));
+      const name = n <= 2 ? 'read_file' : 'submit_review';
+      const input = n <= 2 ? { path: sql.path, side: 'head', startLine: 1, endLine: 1 } : n === 3 ? { findings: [] } : answer;
+      return Response.json({ choices: [{ finish_reason: 'tool_calls', message: {
+        tool_calls: [{ id: 'c' + n, function: { name, arguments: JSON.stringify(input) } }],
+      } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    } });
+  const result = await review(view([sql]), client, { maxSteps: 2, routing });
+  assert.equal(result.status, 'COMPLETE', result.limitations.join());
+  assert.deepEqual(bodies.map(b => b.model), Array(4).fill(routing.deep.model));
+  assert.deepEqual(bodies.map(b => b.reasoning_effort), ['high', 'high', undefined, 'low']);
+  assert.deepEqual(bodies.map(b => b.tools.length), [5, 5, 1, 1]);
+  assert.equal(result.usage.estimatedCostUsd, 140 / 1e6);
+});
+
+test('a prior P0 escalates only its owning shard while unrelated files stay standard', async () => {
+  const files = Array.from({ length: 20 }, (_, i) => file('module/item' + i + '.ts'));
+  const anchor = { path: files[0].path, side: 'head' as const, startLine: 1, endLine: 1 };
+  const prior: PriorFinding = { id: 'prior', severity: 'P0', category: 'logic_null_bounds', symbolOrKey: 'f',
+    triggerAnchor: anchor, impactAnchor: anchor };
+  const overrides: (ModelOverride | undefined)[] = [];
+  const result = await review(view(files), { async complete(messages, _tools, _signal, _limit, _tries, _sent, override) {
+    const data = JSON.parse(messages[1].content!.split(/<UNTRUSTED-[a-f0-9]+>\n/)[1].split('\n')[0]);
+    overrides.push(override);
+    const owner = data.initial.find((f: FileDiff) => f.path === anchor.path);
+    if (owner) {
+      assert.deepEqual(override, routing.deep);
+      return submit({ ...answer, resolutions: [
+        { prevId: prior.id, status: 'fixed', evidenceIds: [owner.evidenceId], note: 'Value is initialized.' },
+      ] });
+    }
+    assert.deepEqual(override, routing.standard);
+    return submit();
+  } }, { routing, reReview: { strategy: 'full_with_prior', priorFindings: [prior] } });
+  assert.equal(result.status, 'COMPLETE', result.limitations.join());
+  assert.equal(overrides.filter(o => o?.model === routing.deep.model).length, 1);
+  assert(overrides.length > 1);
+});

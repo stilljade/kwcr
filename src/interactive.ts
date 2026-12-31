@@ -1,6 +1,6 @@
 import { allowsKeyless, configLanguage, loadConfig, saveConfig } from './config.js';
 import { browse, previewFrame, type Preview } from './report.js';
-import type { Language } from './types.js';
+import type { Effort, Language } from './types.js';
 import { fetchBalance, isLoopbackEndpoint, safeEndpoint, type BalanceInfo } from './llm/deepseek.js';
 import { git } from './repo/git.js';
 import {
@@ -27,10 +27,14 @@ export async function waitNextAction(
 
 type Prompt = (text: string, hidden?: boolean) => Promise<string>;
 type Settings = Omit<ReturnType<typeof loadConfig>, 'lang'> & { lang?: Language };
-const presets = ['off', 'low', 'high', 'max'] as const;
-type Preset = typeof presets[number];
-const activeThinking = (config: Pick<Settings, 'thinking' | 'effort'>): Preset => config.thinking === false ? 'off' : config.effort ?? 'high';
-export function cycleThinking(config: Pick<Settings, 'thinking' | 'effort'>, step: 1 | -1): Preset {
+type Preset = Effort | 'off';
+const isDeepSeek = (config: Pick<Settings, 'provider'>) => !config.provider || config.provider === 'deepseek';
+const activeThinking = (config: Pick<Settings, 'provider' | 'thinking' | 'effort'>): Preset => {
+  if (config.thinking === false) return 'off';
+  return isDeepSeek(config) && config.effort === 'medium' ? 'high' : config.effort ?? 'high';
+};
+export function cycleThinking(config: Pick<Settings, 'provider' | 'thinking' | 'effort'>, step: 1 | -1): Preset {
+  const presets: Preset[] = isDeepSeek(config) ? ['off', 'low', 'high', 'max'] : ['off', 'low', 'medium', 'high', 'max'];
   return presets[(presets.indexOf(activeThinking(config)) + step + presets.length) % presets.length];
 }
 
@@ -56,7 +60,6 @@ const menus = {
   ],
 };
 const models = ['deepseek-flash', 'deepseek-v4-pro'];
-const depthOrder: Preset[] = ['high', 'max', 'low', 'off'];
 const validInput = (value: string) => Boolean(value) && !/[\s\p{Control}]/u.test(value) && !/^(['"]).*\1$/.test(value);
 const marked = (notes: string[], active: number) => notes.map((note, i) => i === active ? `✓ ${note}` : note);
 export async function selectAction(config: Settings, ask: Prompt, save: typeof saveConfig, options: MenuOptions = {}): Promise<string[] | undefined> {
@@ -81,15 +84,16 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     config = reload?.() ?? { ...config, ...settings };
   };
   const saveModel = (model: string) => {
-    const switching = config.provider !== undefined && config.provider !== 'deepseek';
+    const switching = !isDeepSeek(config);
     update({ KWCR_PROVIDER: undefined, KWCR_BASE_URL: undefined, KWCR_MODEL: undefined, KWCR_API_KEY: undefined, DEEPSEEK_MODEL: model },
       { provider: undefined, baseUrl: undefined, apiKey: switching ? '' : config.apiKey, model });
     if (switching) balance = undefined;
     notify(t('✓ 模型已切换为 ', '✓ Switched model to ') + (config.model ?? models[0]));
   };
   const saveThinking = (depth: Preset) => {
-    const values: Record<string, string> = { DEEPSEEK_THINKING: depth === 'off' ? 'disabled' : 'enabled' };
-    if (depth !== 'off') values.DEEPSEEK_REASONING_EFFORT = depth;
+    const prefix = isDeepSeek(config) ? 'DEEPSEEK' : 'KWCR';
+    const values: Record<string, string> = { [prefix + '_THINKING']: depth === 'off' ? 'disabled' : 'enabled' };
+    if (depth !== 'off') values[prefix + '_REASONING_EFFORT'] = depth;
     update(values, { thinking: depth !== 'off', ...(depth === 'off' ? {} : { effort: depth }) });
     notify(t('✓ 思考深度已切换为 ', '✓ Thinking effort: ') + formatThinking(config, config.lang));
   };
@@ -102,9 +106,8 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     }
     notify(t('✓ 界面与输出语言：中文', '✓ Interface & output language: English'));
   };
-  const isDeepSeek = () => !config.provider || config.provider === 'deepseek';
   const keyPrompt = async (initial: boolean) => {
-    const deepseek = isDeepSeek();
+    const deepseek = isDeepSeek(config);
     const vendorKey = deepseek && !config.baseUrl && !process.env.KWCR_API_KEY;
     const label = deepseek ? 'DeepSeek API Key' : 'API Key';
     const required = initial && deepseek;
@@ -268,12 +271,18 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     balance = await options.loadBalance?.(config);
   };
   const selectThinking = async () => {
-    const depths = config.lang === 'en' ? ['High', 'Max', 'Low', 'Off'] : ['高深度 · high', '极致深度 · max', '轻量快速 · low', '关闭思考 · off'];
-    const index = await pick(depths, menu()[6], { meta: () => marked([
-      t('推荐 · 精度与速度平衡', 'Recommended · Balanced speed and accuracy'), t('复杂大改动深度推理', 'Deep reasoning for complex changes'),
-      t('低延迟快审', 'Fast review'), t('直接输出', 'Direct response'),
-    ], depthOrder.indexOf(activeThinking(config))) });
-    if (index !== undefined) saveThinking(depthOrder[index]);
+    const choices: [Preset, string, string][] = [
+      ['high', t('高深度 · high', 'High'), t('推荐 · 精度与速度平衡', 'Recommended · Balanced speed and accuracy')],
+      ['medium', t('中等深度 · medium', 'Medium'), t('常规审查', 'Routine review')],
+      ['max', t('极致深度 · max', 'Max'), t('复杂大改动深度推理', 'Deep reasoning for complex changes')],
+      ['low', t('轻量快速 · low', 'Low'), t('低延迟快审', 'Fast review')],
+      ['off', t('关闭思考 · off', 'Off'), t('直接输出', 'Direct response')],
+    ];
+    const depths = choices.filter(([depth]) => depth !== 'medium' || !isDeepSeek(config));
+    const index = await pick(depths.map(([, label]) => label), menu()[6], {
+      meta: () => marked(depths.map(([, , note]) => note), depths.findIndex(([depth]) => depth === activeThinking(config))),
+    });
+    if (index !== undefined) saveThinking(depths[index][0]);
   };
   const settings = [selectModel, selectThinking, switchRepo, () => keyPrompt(false), switchLanguage];
   const resolve = async (choice: number) => {
@@ -337,10 +346,10 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       config.model ?? models[0], formatThinking(config, config.lang), repo?.isGit ? repo.name : t('未指定', 'Not set'),
       !config.apiKey.trim() && allowsKeyless(config) ? t('本地免密钥', 'Local keyless') : maskKey(config.apiKey, config.lang), t('中文','English')];
   };
-  const adjustable = (i: number) => i === 0 && bases().length > 1 || i === 5 && isDeepSeek() || i === 6 || i === 9;
+  const adjustable = (i: number) => i === 0 && bases().length > 1 || i === 5 && isDeepSeek(config) || i === 6 || i === 9;
   const cycle = (i: number, dir: 1 | -1) => {
     if (i === 0 && bases().length) baseIndex = (baseIndex + dir + bases().length) % bases().length;
-    if (i === 5 && isDeepSeek()) saveModel(config.model === models[1] ? models[0] : models[1]);
+    if (i === 5 && isDeepSeek(config)) saveModel(config.model === models[1] ? models[0] : models[1]);
     if (i === 6) saveThinking(cycleThinking(config, dir));
     if (i === 9) switchLanguage();
   };

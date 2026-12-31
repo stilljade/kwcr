@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { findPreviousReport, resolveReportRoot, saveReviewReport, validateReportRoot } from './archive.js';
 import { canResume } from './checkpoint.js';
-import { configuredModel, configLanguage, loadConfig } from './config.js';
+import { checkpointModel, configuredModel, configLanguage, loadConfig } from './config.js';
 import { applySuppression, formatDiagnostics, MAX_DIAGNOSTICS_BYTES, prepareReviewInputs, readSafeRegularFile, resolveReReview } from './policy.js';
 import { git } from './repo/git.js';
 import { createSource } from './repo/view.js';
@@ -232,10 +232,10 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     const reReview = values.previous === undefined ? undefined : await resolveReReview(previous, meta, historySource, signal);
     progress.phase('analyze');
     const rawResult = await review(prepared.source, configuredModel(config), {
-      deep: values.deep, resume: values.resume, diagnostics,
+      deep: values.deep, routing: config.routing, resume: values.resume, diagnostics,
       ...((!values['no-save'] || values.resume || process.env.KWCR_CHECKPOINT_DIR?.trim()) && {
         checkpoint: { repoHash: meta.repoHash, policyHash: meta.policyHash, protectedDirs, secrets: [config.apiKey, ...envSecrets()],
-          model: JSON.stringify([config.provider ?? 'deepseek', config.model ?? 'deepseek-flash', config.baseUrl, config.thinking, config.effort]) },
+          model: checkpointModel(config) },
       }),
       lang, reReview, failOn: prepared.failOn, context: prepared.context, maxSteps, maxTokens, maxDurationMs, ...(values['no-shard'] ? { shard: false } : {}),
     }, event => {
