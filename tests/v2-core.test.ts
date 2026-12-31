@@ -72,6 +72,46 @@ test('Lane 0 clears only provably unreferenced deletions, promotes layout refere
   assert.equal(result.exitCode, 1);
 });
 
+test('small reviews pass live deletion references to the selected model and respect cancellation', async () => {
+  const hit = { path: 'app/client.ts', line: 7 };
+  const routing = { deep: { model: 'deep' }, standard: { model: 'standard' } };
+  for (const shard of [undefined, false, true]) for (const dangling of [true, false]) {
+    const source = view([file('lib/old.ts', 'export class Removed {}', true), file('res/layout/user_row.xml', '<View/>', true)]);
+    const batches: string[][] = [], routes: unknown[] = [], refs: object[] = [];
+    source.searchBatch = async (symbols, signal) => {
+      if (signal) batches.push(symbols);
+      return new Map(symbols.map(symbol => [symbol, { truncated: false, matches: dangling && symbol !== 'R.layout.user_row' ? [hit] : [] }]));
+    };
+    const result = await review(source, { async complete(messages, _t, _s, _o, _a, _c, override) {
+      if (dangling) assert.deepEqual(override, routing.deep);
+      refs.push(...payload(messages).danglingRefs);
+      return answer();
+    } }, { shard, routing }, event => { if (event.stage === 'route') routes.push(event.detail); });
+    assert.equal(result.status, 'COMPLETE', result.limitations.join());
+    assert.deepEqual(batches, [['Removed', 'R.layout.user_row', 'UserRowBinding']]);
+    assert.deepEqual(refs, dangling ? [{ symbol: 'Removed', ...hit }, { symbol: 'UserRowBinding', ...hit }] : []);
+    if (!shard || dangling) assert.deepEqual(routes, [{ tier: dangling ? 'deep' : 'standard', reason: dangling ? 'dangling_delete' : 'default',
+      model: dangling ? 'deep' : 'standard', ...(shard && { shard: 1 }) }]);
+  }
+  const controller = new AbortController(), source = view([file('old.ts', 'export class Removed {}', true)]);
+  let calls = 0;
+  source.searchBatch = async () => { controller.abort(); return new Map(); };
+  const result = await review(source, { async complete() { calls++; return answer(); } }, {}, undefined, controller.signal);
+  assert.deepEqual([result.status, calls], ['PARTIAL', 0]);
+});
+
+test('minor triage suspects retain the standard route below the light shard threshold', async () => {
+  const input = files(41), routes: unknown[] = [];
+  const result = await review(view(input), { async complete(messages, tools) {
+    if (tools[0].function.name !== 'submit_triage') return answer();
+    const paths = names(payload(messages).files);
+    const suspects = paths.filter(p => p === input[0].path).map(path => ({ path, severity: 'minor', reason: 'cosmetic' }));
+    return answer({ suspects, clean: paths.filter(p => p !== input[0].path) }, 'submit_triage');
+  } }, {}, event => { if (event.stage === 'route') routes.push(event.detail); });
+  assert.deepEqual([result.status, result.usage.requests], ['COMPLETE', 3]);
+  assert.deepEqual(routes, [{ tier: 'standard', reason: 'default', shard: 1 }]);
+});
+
 test('Lane 1 only reviews resources after local test and documentation checks', async () => {
   const source = view([...files(40, 'md'), ...files(40, 'test.ts'), file('res/values/strings.xml')]);
   source.read = source.search = async () => assert.fail('unexpected exploration');
@@ -91,9 +131,11 @@ test('Lane 1 only reviews resources after local test and documentation checks', 
 test('Lane 2 hard bypass is limited to critical paths, dangling deletions and critical changed primitives', () => {
   for (const code of ['Mutex()', 'Semaphore()', 'atomic.Add()', 'synchronized(lock)', 'CompareAndSwap()', 'WeakKeyDictionary()', 'new WeakMap()', 'new WeakRef(obj)',
     'WeakSet()', 'postponed', 'cls.__annotations__', 'billing', 'recordPayment()', 'ledger.debit(x)', 'wallet', 'OAuth2', 'JWT', 'authz', 'authn', 'proguard',
-    'CREATE  INDEX', 'alter table', 'DROP\tCOLUMN']) {
+    'CREATE  INDEX', 'alter table', 'DROP\tCOLUMN', 'hmac', 'verifySignature', 'timingSafeEqual', 'dangerouslySetInnerHTML',
+    'rawQuery', 'execFile', 'execSync', 'child_process', 'csrf', 'xsrf', 'rbac', 'acl']) {
     assert(highRisk(file('logic/index.ts', code)), code);
   }
+  for (const name of ['myHmac', 'rawQueryBuilder', 'execFileSync', 'acls', 'oracle', 'csrfToken']) assert(!highRisk(file('src/a.ts', name)), name);
   const changed = file('ui/Panel.kt', 'close()');
   changed.lines.unshift({ kind: '=', text: 'val lock = Mutex()', head: 1, base: 1 });
   assert(!highRisk(changed));

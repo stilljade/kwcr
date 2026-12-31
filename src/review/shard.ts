@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { openCheckpoint } from '../checkpoint.js';
 import { emptyUsage } from '../llm/deepseek.js';
 import { renderDiff } from '../repo/diff.js';
-import { findDeletedSymbolRefs, testOrDoc } from '../repo/symbols.js';
+import { findDeletedSymbolRefs, sourceDeletion, testOrDoc } from '../repo/symbols.js';
 import { hash, redactPayload, redactText, sanitizeOutbound } from '../security/guard.js';
 import { hasCoverageGap, type FileCoverage, type FileDiff, type Finding, type ModelClient, type ReviewEvent, type ReviewFn, type ReviewOptions, type ReviewResult, type SourceView } from '../types.js';
 import { evidenceFor, registerEvidence, reviewBudget, reviewSignal, riskTier, runSingleReview, type Focus } from './loop.js';
@@ -10,7 +10,7 @@ import { fingerprint } from './prompt.js';
 import { mergeUsage } from './protocol.js';
 import { finishReReview, headLookup, inspectPriorSecrets, redactReview, type ResolutionDraft } from './rereview.js';
 import { toolError, type Evidence, type Ledger } from './tools.js';
-import { highRisk, routeForLightShard, selectReviewRoute } from './routing.js';
+import { highRisk, routeForLightShard, selectReviewRoute, type ReviewRoute } from './routing.js';
 import { referenceGraph, screen, type Decision } from './triage.js';
 import { deduplicate, localFindings } from './verify.js';
 
@@ -242,14 +242,13 @@ export async function executeShardedReview(
     }
     const local = covered.size;
     if (local) summaries.add(en ? `Local secret scan cleared ${local} test/doc file(s).` : `本地密钥扫描核销 ${local} 个测试/文档文件。`);
-    const removed = items.filter(({ file: f }) => bulk && f.deleted && riskTier(f.path) !== 0 && !priorPaths.has(f.path) && !covered.has(f.path)
-      && (/\.(?:[jt]sx?|kt|java|py|go|rs|swift)$/i.test(f.path) || /(?:^|\/)res\/layout\/[^/]+\.xml$/.test(f.path))).map(i => i.file);
+    const removed = items.filter(({ file: f }) => sourceDeletion(f) && riskTier(f.path) !== 0 && !covered.has(f.path)).map(i => i.file);
     if (removed.length) {
       const id = unitId('static-r3', removed);
       const saved = checkpoint?.get<{ deletions: Deletions }>(id);
       deletions = saved?.deletions ?? await findDeletedSymbolRefs(removed, source, signal);
-      for (const deletion of deletions) if (deletion.verifiedClean && !options.deep) covered.set(deletion.path, checked(deletion.path));
-      for (const file of removed) if (!covered.has(file.path)) promoted.add(file.path);
+      for (const deletion of deletions) if (bulk && deletion.verifiedClean && !options.deep && !priorPaths.has(deletion.path)) covered.set(deletion.path, checked(deletion.path));
+      for (const d of deletions) if (!covered.has(d.path) && (bulk || d.danglingRefs.length)) promoted.add(d.path);
       if (!saved) checkpoint?.save(id, { deletions, coverage: [...covered.values()], usage: emptyUsage(), findings: [], summary: '', evidenceEntries: [] });
     }
     const cleared = covered.size - local;
@@ -258,6 +257,7 @@ export async function executeShardedReview(
     const core = rest.filter(i => !light(i.file) || promoted.has(i.file.path)).map(i => i.file);
     const active = rest.filter(({ file }) => !file.deleted && riskTier(file.path) === 1);
     const { shards: frozen, clean = new Set<string>(), suspects = new Map<string, string>(), minor = new Set<string>() } = restorePlan(savedPlan, rest) ?? {};
+    const lightMinor = active.length > 100 ? minor : new Set<string>();
     const screening = active.length > 40 && !options.deep && !prepared?.shards;
     if (screening && !frozen) {
       const candidates = active.filter(i => !priorPaths.has(i.file.path) && i.bytes <= 70_000 && !highRisk(i.file));
@@ -276,22 +276,22 @@ export async function executeShardedReview(
           for (const path of decision.clean) clean.add(path);
           for (const { path, reason, severity } of decision.suspects) {
             suspects.set(path, reason);
-            if (active.length > 100 && severity === 'minor') minor.add(path);
+            if (severity === 'minor') minor.add(path);
           }
         }
         return spent;
       }, true);
-      if (suspects.size > minor.size && clean.size) {
+      if (suspects.size > lightMinor.size && clean.size) {
         const direct = referenceGraph(core, true);
-        for (const path of suspects.keys()) if (!minor.has(path)) for (const neighbor of direct.get(path) ?? []) clean.delete(neighbor);
+        for (const path of suspects.keys()) if (!lightMinor.has(path)) for (const neighbor of direct.get(path) ?? []) clean.delete(neighbor);
       }
     }
     if (screening) {
       for (const path of clean) covered.set(path, checked(path));
       summaries.add(en ? `Fast screening cleared ${clean.size} file(s).` : `快速批筛核销 ${clean.size} 个文件。`);
     }
-    const graph = referenceGraph(core.filter(f => !clean.has(f.path) && !minor.has(f.path)));
-    shards = prepared?.shards ?? frozen ?? planShards(rest.filter(i => !clean.has(i.file.path)), graph, promoted, minor);
+    const graph = referenceGraph(core.filter(f => !clean.has(f.path) && !lightMinor.has(f.path)));
+    shards = prepared?.shards ?? frozen ?? planShards(rest.filter(i => !clean.has(i.file.path)), graph, promoted, lightMinor);
     if (!prepared?.shards && !frozen && !interrupted() && !fatal) checkpoint?.save('plan-v2', {
       clean: [...clean], minor: [...minor], suspects: [...suspects],
       shards: shards.map(({ tier, files }) => ({ tier, files: files.map(({ path, fragment, lines }) => ({ path, offset: fragment?.offset, len: fragment && lines.length })) })),
@@ -300,6 +300,7 @@ export async function executeShardedReview(
     const broadcast = new Set<string>();
     const siblings = bulk ? rest.map(i => i.file.path) : files.map(f => f.path);
     const danglingPaths = new Set(deletions.filter(d => d.danglingRefs.length).map(d => d.path));
+    const blockerSuspectPaths = new Set([...suspects.keys()].filter(p => !minor.has(p)));
     const owners = new Map(shards.flatMap((shard, i) => shard.files.map(f => [f.path, i] as const)));
     for (const [i, shard] of shards.entries()) for (const f of shard.files) if (f.oldPath && !owners.has(f.oldPath)) owners.set(f.oldPath, i);
     await schedule(shards, 8, async ({ files: subset, tier }, index, limit) => {
@@ -315,11 +316,12 @@ export async function executeShardedReview(
         const siblingPaths = tier === 2 && bulk ? [] : [...new Set([...neighbors, ...siblings])].filter(p => !paths.has(p)).slice(0, 200).map(p => redactText(sanitizeOutbound(p)));
         const priorFindings = prior?.priorFindings.filter(p => (owners.get(p.triggerAnchor.path) ?? owners.get(p.impactAnchor.path) ?? 0) === index);
         const reReview = prior ? { ...prior, priorFindings: priorFindings! } : undefined;
-        const modelOverride = tier === 2 ? routeForLightShard(options.routing)
-          : selectReviewRoute(subset, { ...options, reReview }, danglingPaths).override;
+        const route: ReviewRoute = tier === 2
+          ? { tier: 'fast', reason: 'tier2_only', override: routeForLightShard(options.routing) }
+          : selectReviewRoute(subset, { ...options, reReview }, danglingPaths, blockerSuspectPaths);
         const shardSource: SourceView = { ...source, limitations: [], read, diff: async () => subset, checkFreshness: async () => true };
         const shardEmit = (ev: ReviewEvent) => {
-          if (!['turn', 'tool', 'verifier'].includes(ev.stage)) return;
+          if (!['route', 'turn', 'tool', 'verifier'].includes(ev.stage)) return;
           const detail = ev.detail as Record<string, unknown>;
           event({ stage: ev.stage, detail: { ...detail, shard: index + 1, ...(typeof detail.evidenceId === 'string' && { evidenceId: prefix + detail.evidenceId }) } });
         };
@@ -328,7 +330,7 @@ export async function executeShardedReview(
           ...(tier === 2 && bulk && { context: [lightReview, options.context].filter(Boolean).join('\n') }),
           maxSteps, maxDurationMs: maxDurationMs === undefined ? undefined : Math.max(1, deadline - Date.now()),
           reReview }, shardEmit, signal, {
-          modelOverride, skipLocal: true, precomputedFiles: subset, allDiffFiles: focus?.all ?? files, precomputedFingerprintPaths: fpPaths,
+          route, skipLocal: true, precomputedFiles: subset, allDiffFiles: focus?.all ?? files, precomputedFingerprintPaths: fpPaths,
           shardLimit: limit, sharedBudget: options.maxTokens !== undefined, singleShotNoTools: tier === 2, forceReview: tier !== 2, siblingPaths,
           danglingRefs: deletions.filter(d => paths.has(d.path)).flatMap(d => d.danglingRefs),
           suspects: subset.filter(f => suspects.has(f.path)).map(f => ({ path: f.path, reason: suspects.get(f.path)! })),

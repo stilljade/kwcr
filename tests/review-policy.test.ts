@@ -121,6 +121,40 @@ test('atomic primitives signal shared state and high risk without matching ordin
   }
 });
 
+test('locking, actors and isolation levels signal shared state on either side of a change', () => {
+  const primitives = ['Lock', 'RLock', 'RwLock', 'ReentrantLock', 'StampedLock', 'CountDownLatch', 'Barrier', 'CondVar',
+    'asyncio.Lock', 'threading.Lock', 'os_unfair_lock', 'NSCondition', 'withLock', '_LEDGER_CACHE_LOCK', 'CACHE_2LOCK',
+    '@MainActor', 'DispatchQueue', 'CoroutineScope', 'for  update', 'FOR SHARE', 'SERIALIZABLE', 'repeatable\tread'];
+  for (const text of [...primitives, 'block()', 'clock()', 'unlock()', 'UI_BLOCK', 'APP_CLOCK', 'MODE_UNLOCK', 'MyLock', 'withLocks', 'for updates', 'isSerializable']) {
+    for (const kind of ['+', '-'] as const) {
+      const file: FileDiff = { path, status: 'checked', deleted: false, lines: [{ kind, text }] };
+      assert.equal(changesSharedState(file), primitives.includes(text), text);
+      assert.equal(highRisk(file), primitives.includes(text), text);
+    }
+  }
+});
+
+test('only changed code triggers content risk, with protected paths and dangling deletions checked independently', () => {
+  const text = 'mutex wallet oauth execSync()';
+  const sample = (path: string, code = text): FileDiff => ({ path, status: 'checked', deleted: false, lines: [{ kind: '+', text: code }] });
+  for (const doc of ['README.md', 'docs/reference.md', 'parser.test.ts', 'test_router.py']) {
+    assert(!changesSharedState(sample(doc)));
+    assert(!highRisk(sample(doc)));
+    assert(highRisk({ ...sample(doc), deleted: true }, true));
+  }
+  for (const prefix of ['//', '#', '/*', '*', '-- ']) {
+    const file = sample(path, '  ' + prefix + text);
+    file.lines.push({ kind: '-', text: prefix + text }, { kind: '=', text });
+    assert(!changesSharedState(file));
+    assert(!highRisk(file));
+  }
+  assert(highRisk(sample(path, 'execSync(cmd) // run')));
+  for (const config of ['integrationTest/build.gradle.kts', 'deploy.yml', 'pipeline.yaml', '.github/workflows/.eslintrc.yml', 'k8s/.prettierrc.yaml']) {
+    assert(highRisk(sample(config, '# mutex')), config);
+  }
+  for (const config of ['.prettierrc.yaml', 'web/.eslintrc.yml']) assert(!highRisk(sample(config, 'indent: 2')), config);
+});
+
 test('repairing citations requires explicit confirmation from the model and never rewrites a finding', async () => {
   const other = 'lib/paint.ts';
   const impactAnchor = { ...anchor, path: other };
@@ -183,7 +217,7 @@ test('interrupting citation correction retains the first submission and its veri
 
 test('the shared state cue is derived from changed lines and keeps code in its original fence', async () => {
   for (const [kind, line, expected] of [['+', 'registry = new WeakMap()', true], ['-', 'let lock = new Mutex()', true],
-    ['=', 'let lock = new Mutex()', false], ['+', 'let label = "ok"', false]] as const) {
+    ['=', 'let lock = new Mutex()', false], ['+', '// mutex', false], ['-', 'withLock {}', true], ['+', 'let label = "ok"', false]] as const) {
     let user = '';
     const sample: SourceView = { ...source, read: async () => line, diff: async () => [{ path, status: 'checked', deleted: false,
       lines: [{ kind, text: line, base: kind !== '+' ? 1 : undefined, head: kind !== '-' ? 1 : undefined }] }] };

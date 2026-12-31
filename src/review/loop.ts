@@ -2,11 +2,11 @@ import type { CanonicalMessage, FileCoverage, FileDiff, Finding, ModelClient, Mo
 import { hasCoverageGap } from '../types.js';
 import { emptyUsage } from '../llm/deepseek.js';
 import { ModelError } from '../llm/errors.js';
-import { collectSiblingOutline, collectSymbolHints, optionalDiff, riskTier } from '../repo/symbols.js';
+import { collectSiblingOutline, collectSymbolHints, findDeletedSymbolRefs, optionalDiff, riskTier, sourceDeletion } from '../repo/symbols.js';
 export { riskTier };
 import { renderDiff } from '../repo/diff.js';
 import { redactPayload, redactText, sanitizeOutbound } from '../security/guard.js';
-import { changesSharedState, selectReviewRoute } from './routing.js';
+import { changesSharedState, selectReviewRoute, type ReviewRoute } from './routing.js';
 import { closeInstruction, fence, fingerprint, sharedStateCheck, systemPrompt } from './prompt.js';
 import { executeShardedReview, exceedsShardThreshold, sizeCheckedDiffs } from './shard.js';
 import { covers, definitions as standardDefinitions, diffEvidence, prepare, toolError, type Ledger, type Submission } from './tools.js';
@@ -68,7 +68,7 @@ type InternalOptions = {
   singleShotNoTools?: boolean; forceReview?: boolean; shardLimit?: number; sharedBudget?: boolean; onSpent?: (tokens: number) => void;
   danglingRefs?: { symbol: string; path: string; line: number }[];
   suspects?: { path: string; reason: string }[];
-  started?: number; sharedSignal?: AbortSignal; siblingPaths?: string[]; modelOverride?: ModelOverride;
+  started?: number; sharedSignal?: AbortSignal; siblingPaths?: string[]; modelOverride?: ModelOverride; route?: ReviewRoute;
 };
 
 export function reviewBudget({ maxSteps = 32, maxTokens = 600_000, maxDurationMs }: ReviewOptions) {
@@ -154,10 +154,6 @@ export async function runSingleReview(
     if (!valid) throw new Error('Invalid review budget');
     if (!internal?.precomputedFiles) checkBudget();
     const files = internal?.precomputedFiles ?? await source.diff(signal);
-    const activeOverride = internal?.modelOverride ?? (options.routing && !light ? selectReviewRoute(files, options).override : undefined);
-    const forcedModel: ModelOverride = light
-      ? { ...(activeOverride?.model && { model: activeOverride.model }), thinking: false }
-      : { ...activeOverride, thinking: false };
     coverage = files.map(({ path, status }) => ({ path, status }));
     snapshot = focus?.all ?? files;
     checkBudget();
@@ -167,6 +163,24 @@ export async function runSingleReview(
     const repo = fingerprint(fpPaths);
     event({ stage: 'fingerprint', detail: repo });
     const checked = files.filter(f => f.status === 'checked').sort((a, b) => riskTier(a.path) - riskTier(b.path));
+    const removed = internal?.route ? [] : checked.filter(sourceDeletion);
+    let danglingPaths: Set<string> | undefined, danglingRefs = internal?.danglingRefs;
+    if (removed.length) {
+      checkBudget();
+      const deletions = await findDeletedSymbolRefs(removed, source, signal);
+      checkBudget();
+      danglingPaths = new Set(deletions.filter(d => d.danglingRefs.length).map(d => d.path));
+      danglingRefs ??= deletions.flatMap(d => d.danglingRefs);
+    }
+    const route = internal?.route ?? selectReviewRoute(files, options, danglingPaths);
+    const activeOverride = internal?.modelOverride ?? route.override;
+    const forcedModel: ModelOverride = light
+      ? { ...(activeOverride?.model && { model: activeOverride.model }), thinking: false }
+      : { ...activeOverride, thinking: false };
+    const selected = light ? forcedModel : activeOverride;
+    const { model: modelName, thinking, effort } = { ...options.modelDefaults, ...selected };
+    event({ stage: 'route', detail: { tier: route.tier, reason: route.reason, ...(modelName && { model: modelName }),
+      ...(thinking !== false && effort && { effort }), ...(thinking !== undefined && { thinking }) } });
     const core = checked.filter(f => riskTier(f.path) < 2), initial = [], deferred = [];
     let bytes = Math.min(400_000, maxTokens);
     for (const file of checked) {
@@ -194,7 +208,7 @@ export async function runSingleReview(
           + 'Compare first use, repeated calls and re-entry with retained state. Distinguish availability from actual consumption. Check who performs the skipped work and cite code.\n' : '')
         + (context ? `Trusted background (verify against source):\n${context}\n` : '')
         + (prior ? reReviewUserNote(prior, options.lang) : '')
-        + fence(redactPayload({ symbolHints, files: coverage, initial, pending: [...pending], deferred, siblingOutline, danglingRefs: internal?.danglingRefs,
+        + fence(redactPayload({ symbolHints, files: coverage, initial, pending: [...pending], deferred, siblingOutline, danglingRefs,
           suspects: internal?.suspects, siblingPaths: internal?.siblingPaths, priorFindings: prior?.priorFindings.map(priorCoordinates), deltaPaths: history?.deltaPaths?.map(sanitizeOutbound) })) },
     ];
     const seenIds = new Set<string>(), signatures = new Set<string>();

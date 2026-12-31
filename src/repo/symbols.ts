@@ -3,7 +3,7 @@ import { redactPayload } from '../security/guard.js';
 import { deletionReferencePath, isPlainDocument, testDirectory } from './search.js';
 import { hot, linesOf } from './diff.js';
 
-const tier0 = /\.sql$|(?:^|\/)(?:migrations?|schema|k8s)\/|Dockerfile|nginx|(?:^|\/)(?:auth|authn|authz)(?:\/|[._-])|\.(?:ya?ml|tf)$|package\.json$|pom\.xml$|go\.mod$|Cargo\.toml$|build\.gradle/i;
+const tier0 = /\.sql$|(?:^|\/)(?:migrations?|schema|k8s)\/|Dockerfile|nginx|(?:^|\/)(?:auth|authn|authz)(?:\/|[._-])|\.tf$|package\.json$|pom\.xml$|go\.mod$|Cargo\.toml$|build\.gradle/i;
 const tier0Business = /(?:^|\/)(?:middleware|security|permissions?|rbac|acl|payment|billing|ledger|wallet)(?:\/|[._-])/i;
 const tier0Config = /schema\.prisma$|(?:^|\/)\.github\/workflows\/|(?:^|\/)(?:pyproject\.toml|requirements[^/]*\.txt|Gemfile|composer\.json)$|\.csproj$/i;
 const testName = /(?:^|\/)test_[^/]+\.py$|_(?:test|spec)\.[a-z]+$|(?:Test|Tests|Spec)\.(?:java|kt|swift|cs|scala|php|m|mm)$/;
@@ -20,6 +20,7 @@ export function riskTier(path: string): 0 | 1 | 2 {
   if (!protectedFile && (androidUi.test(path) || staticUi.test(path))) return 2;
   if (tier0Config.test(path)) return 0;
   if (!protectedFile && (tier2(path) || localization.test(path) || resourceJson.test(path))) return 2;
+  if (/\.ya?ml$/i.test(path) && !/(?:^|\/)\.(?:prettier|eslint)rc\.ya?ml$/i.test(path)) return 0;
   return tier0.test(path) || tier0Business.test(path) ? 0 : 1;
 }
 export const optionalDiff = (path: string, bytes: number) => bytes > 8_192 && riskTier(path) === 2 && tier2(path);
@@ -121,11 +122,14 @@ export async function collectSiblingOutline(files: FileDiff[], source: Pick<Sour
   return visible;
 }
 
+const sourceExtension = /\.(?:[jt]sx?|kt|java|py|go|rs|swift)$/i;
+export const sourceDeletion = (file: FileDiff) => file.deleted && (sourceExtension.test(file.path) || /(?:^|\/)res\/layout\/[^/]+\.xml$/.test(file.path));
+
 function deletedSymbols(file: FileDiff): string[] {
   if (!file.deleted || file.status !== 'checked' || riskTier(file.path) === 0 || file.lines.some(row => row.kind !== '-')) return [];
   const layout = /(?:^|\/)res\/layout\/([a-z0-9_]+)\.xml$/.exec(file.path)?.[1];
   if (layout) return ['R.layout.' + layout, layout.split('_').map(s => s.slice(0, 1).toUpperCase() + s.slice(1)).join('') + 'Binding'];
-  if (!/\.(?:[jt]sx?|kt|java|py|go|rs|swift)$/.test(file.path)) return [];
+  if (!sourceExtension.test(file.path)) return [];
   const code = codeFilter();
   return [...new Set(file.lines.flatMap(({ text }) => code(text) && !/^\s/.test(text) ? names(text, true) : []))];
 }

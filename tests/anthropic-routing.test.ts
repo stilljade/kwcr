@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { fixtureEnvironment, initializeFixture } from '../eval/fixture.js';
 import { configSecrets } from '../src/security/guard.js';
 import { runKey } from '../src/checkpoint.js';
 import { checkpointModel, loadConfig, saveConfig } from '../src/config.js';
@@ -245,19 +248,62 @@ test('route precedence ignores skipped files, respects prior findings and dangli
   assert.equal(routeForLightShard(), undefined);
   assert.deepEqual(routeForTriage(routing), routing.fast);
   assert.deepEqual(routeForLightShard(routing), { model: routing.fast.model, thinking: false });
-  assert.deepEqual(selectReviewRoute([sql], {}), { tier: 'deep', override: undefined });
-  assert.deepEqual(selectReviewRoute([tail, { ...sql, status: 'skipped_binary' }], { routing }), { tier: 'fast', override: routing.fast });
+  assert.deepEqual(selectReviewRoute([sql], {}), { tier: 'deep', reason: 'tier0_path', override: undefined });
+  assert.deepEqual(selectReviewRoute([tail, { ...sql, status: 'skipped_binary' }], { routing }), { tier: 'fast', reason: 'tier2_only', override: routing.fast });
   assert.equal(selectReviewRoute([], { routing }).tier, 'standard');
   assert.equal(selectReviewRoute([{ ...source, deleted: true }], { routing }, new Set([source.path])).tier, 'deep');
+  const suspects = new Set([source.path]);
+  assert.deepEqual(selectReviewRoute([source], { routing }, undefined, suspects), { tier: 'deep', reason: 'triage_blocker', override: routing.deep });
+  assert.equal(selectReviewRoute([source], { deep: true }, undefined, suspects).reason, 'cli_deep');
+  assert.equal(selectReviewRoute([source, lock], {}, undefined, suspects).reason, 'shared_state');
+  assert.equal(selectReviewRoute([file(source.path, 'verifySignature(data)')], {}, undefined, suspects).reason, 'critical_pattern');
+  assert.equal(selectReviewRoute([source, lock, sql], {}).reason, 'tier0_path');
+  assert.equal(selectReviewRoute([source], {}, undefined, new Set()).reason, 'default');
+  assert.equal(selectReviewRoute([tail, { ...source, status: 'skipped_binary' }], {}, undefined, suspects).tier, 'fast');
+  for (const path of ['README.md', 'docs/locks.md', 'cache.test.ts', 'test_cache.py']) {
+    const doc = file(path, 'oauth wallet mutex');
+    assert.equal(selectReviewRoute([doc], {}).tier, 'fast');
+    assert.equal(selectReviewRoute([source, doc], {}).tier, 'standard');
+    assert.equal(selectReviewRoute([{ ...doc, deleted: true }], {}, new Set([path])).reason, 'dangling_delete');
+  }
   const anchor = { path: tail.path, side: 'head' as const, startLine: 1, endLine: 1 };
   for (const severity of ['P0', 'P1'] as const) {
     const prior: PriorFinding = { id: 'f', category: 'logic_null_bounds', severity, symbolOrKey: 'f', triggerAnchor: anchor, impactAnchor: anchor };
     const route = selectReviewRoute([tail], { routing, reReview: { strategy: 'full_with_prior', priorFindings: [prior] } });
     assert.equal(route.tier, severity === 'P0' ? 'deep' : 'standard');
+    assert.equal(route.reason, severity === 'P0' ? 'prior_p0' : 'default');
   }
   for (const f of [tail, sql]) assert.deepEqual(selectReviewRoute([f], {
     routing: { standard: { model: undefined, thinking: false, effort: undefined } },
   }).override, { thinking: false });
+});
+
+test('CLI explains the chosen route and traces it separately from the 1.4 JSON report', t => {
+  const home = mkdtempSync(join(tmpdir(), 'kwcr-route-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const bin = fileURLToPath(new URL('../bin/kwcr.mjs', import.meta.url));
+  const response = { choices: [{ finish_reason: 'tool_calls', message: { reasoning_content: 'Fixture review', tool_calls: [
+    { id: 'fixture', type: 'function', function: { name: 'submit_review', arguments: JSON.stringify(answer) } },
+  ] } }] };
+  const mock = 'globalThis.fetch = async () => Response.json(' + JSON.stringify(response) + ');';
+  for (const [line, tier, reason, effort] of [
+    ['_LEDGER_CACHE_LOCK = make_lock()', 'deep', 'shared_state', 'max'],
+    ['# wallet mutex', 'standard', 'default', 'high'],
+  ]) {
+    const repo = initializeFixture({ base: {}, head: { 'sync.py': line + '\n' } });
+    t.after(repo.cleanup);
+    const trace = join(home, tier + '.jsonl');
+    const env = { ...fixtureEnvironment(home), DEEPSEEK_API_KEY: randomUUID(), KWCR_DEEP_EFFORT: 'max' };
+    const run = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(mock), bin, 'check',
+      '--staged', '--json', '--trace', trace, '--explain', '--no-save'], { cwd: repo.root, encoding: 'utf8', env });
+    assert.equal(run.status, 0, run.stderr);
+    const report = JSON.parse(run.stdout), detail = { tier, reason, model: 'deepseek-flash', effort, thinking: true };
+    assert.equal(report.schemaVersion, '1.4');
+    assert(!Object.hasOwn(report, 'route'));
+    assert.deepEqual(run.stderr.split('\n').filter(line => line.startsWith('[route]')), ['[route] ' + JSON.stringify(detail)]);
+    const events = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(events.filter(e => e.stage === 'route'), [{ stage: 'route', detail }]);
+  }
 });
 
 test('small reviews select a single tier from the entire checked diff', async () => {
@@ -285,14 +331,19 @@ test('large mixed diffs route screening, light, regular and high-risk shards sep
       for (const f of data.initial) calls.set(f.path, override);
       return submit();
     } };
-    const result = await review(view(files), model, { routing, deep });
+    const routes: unknown[] = [];
+    const result = await review(view(files), model, { routing, deep }, e => { if (e.stage === 'route') routes.push(e.detail); });
+    assert.equal(routes.length, result.shards);
+    assert.equal(result.usage.requests, routes.length + screens.length);
+    assert(routes.some(r => (r as { reason: string }).reason === (deep ? 'cli_deep' : 'triage_blocker')));
+    assert(routes.every(r => Object.hasOwn(r as object, 'shard')));
     assert.equal(result.status, 'COMPLETE', result.limitations.join());
     assert.equal(screens.length > 0, !deep);
     for (const screen of screens) assert.deepEqual(screen, routing.fast);
     assert.equal(calls.size, files.length);
     assert.deepEqual(calls.get(tail.path), { model: routing.fast.model, thinking: false });
     for (const path of [sql.path, 'auth/check.ts', lock.path]) assert.deepEqual(calls.get(path), routing.deep);
-    assert.deepEqual(calls.get('app/item0.ts'), deep ? routing.deep : routing.standard);
+    assert.deepEqual(calls.get('app/item0.ts'), routing.deep);
     if (deep) for (const f of files.slice(0, -1)) assert.deepEqual(calls.get(f.path), routing.deep);
   }
 });

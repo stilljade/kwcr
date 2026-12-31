@@ -234,6 +234,8 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     progress.phase('analyze');
     const rawResult = await review(prepared.source, configuredModel(config), {
       deep: values.deep, routing: config.routing, resume: values.resume, diagnostics,
+      modelDefaults: { model: config.model ?? 'deepseek-flash', thinking: config.thinking,
+        effort: config.effort ?? (config.provider === 'openai' ? undefined : 'high') },
       ...((!values['no-save'] || values.resume || process.env.KWCR_CHECKPOINT_DIR?.trim()) && {
         checkpoint: { repoHash: meta.repoHash, policyHash: meta.policyHash, protectedDirs, secrets,
           model: checkpointModel(config) },

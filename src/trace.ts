@@ -138,7 +138,7 @@ export function createProgress(options: {
   return {
     phase(step: 'git' | 'policy' | 'history' | 'analyze') { draw(messages[step]); },
     update({ stage, detail }: ReviewEvent) {
-      if (!active) return;
+      if (!active || stage === 'route') return;
       const data = detail as { files?: unknown; shards?: unknown; shard?: unknown; completed?: unknown; total?: unknown; verifiedFindings?: unknown } | null;
       if (stage === 'diff') {
         const files = Array.isArray(data?.files) ? data.files : [];

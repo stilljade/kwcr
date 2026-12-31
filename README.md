@@ -133,6 +133,10 @@ When configured, KWCR routes deterministically by existing risk signals in [rout
 | `standard` | `KWCR_MODEL`, `KWCR_REASONING_EFFORT` (`low` / `medium` / `high` / `max`) | Regular Tier 1 source shards and standard small reviews |
 | `deep` | `KWCR_DEEP_MODEL`, `KWCR_DEEP_EFFORT` (`low` / `medium` / `high` / `max`) | Tier 0 SQL/migrations/auth/billing/config, high-risk shared-state edits, dangling deletions, P0 re-reviews or `--deep` |
 
+Changes to locks, actors, transaction isolation, signature checks and command execution can trigger `deep`. A blocker from fast screening upgrades its shard without another screening call. Risk keywords in tests, docs and comment-only lines do not trigger an upgrade. Protected paths and deletions with surviving references still qualify.
+
+`--explain` shows the selected tier and reason on stderr, for example `[route] {"tier":"deep","reason":"shared_state","model":"deepseek-flash","effort":"max","thinking":true}`. `--trace FILE` records the same decision as a redacted JSONL event. Shard events include the shard number.
+
 Any change to tier models or efforts invalidates the checkpoint `runKey`.
 
 Only native DeepSeek (`deepseek-flash`) ran in the live benchmarks. The OpenAI-compatible and Anthropic adapters passed offline boundary and protocol contract tests.
@@ -157,7 +161,7 @@ KWCR [plans shards](src/review/shard.ts) when more than 18 files need review or 
 
 | Lane | What happens |
 | --- | --- |
-| 0 · Local checks | Scan for secrets at any size. Only when more than 25 files need review does KWCR clear eligible tests and docs locally and batch-check references to symbols from eligible deleted files. Uncertain deletions go to deep review. |
+| 0 · Local checks | Scan for secrets and check references to eligible deleted symbols at any size. Above 25 files, KWCR can clear eligible tests, docs and verified unreferenced deletions locally. |
 | 1 · Fast screening | Above 40 active, ordinary source files, [screen eligible changes](src/review/triage.ts) in batches of up to 25. Separate clean files from `blocker` and `minor` suspects. Missing or malformed decisions do not clear files. |
 | 2 · Light review | Review lower-risk diffs in a single submission without exploration tools. Above 100 active, ordinary source files, `minor` suspects can take this route. Invalid submissions can require repairs. |
 | 3 · Deep review | Explore high-risk edits and suspected blockers over multiple turns. Follow direct references, read sibling methods and verify the evidence before reporting. |

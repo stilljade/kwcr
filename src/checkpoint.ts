@@ -15,7 +15,7 @@ export const canResume = (result: ReviewResult) => resumable.has(result);
 export function runKey(files: readonly FileDiff[], options: ReviewOptions) {
   const diff = files.map(({ path, ...file }) => path + hash(JSON.stringify(file))).sort();
   const { policyHash, model } = options.checkpoint ?? {};
-  const policy = hash(JSON.stringify([systemPrompt, sharedStateCheck, policyHash, options.context, options.diagnostics, options.reReview]));
+  const policy = hash(JSON.stringify(['routing-v2', systemPrompt, sharedStateCheck, policyHash, options.context, options.diagnostics, options.reReview]));
   return hash(JSON.stringify([diff, policy, options.lang ?? 'zh', model, !!options.deep]));
 }
 
