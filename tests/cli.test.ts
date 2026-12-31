@@ -25,7 +25,7 @@ import { canvas, clipCols, displayWidth, formatErrorHint, formatThinking, maskKe
 
 const bin = fileURLToPath(new URL('../bin/kwcr.mjs', import.meta.url));
 const sourceCli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
-const packageVersion = '1.0.0';
+const packageVersion = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
 test('terminal prompt masks TTY input and releases input listeners on abort', async () => {
   for (const terminal of [true, false]) {
@@ -906,7 +906,7 @@ test('compiled package entry runs with production dependencies and no evaluation
   cpSync(new URL('../node_modules/zod', import.meta.url), join(modules, 'zod'), { recursive: true, dereference: true });
   const version = run('--version');
   assert.equal(version.status, 0, version.stderr);
-  assert.equal(version.stdout.trim(), 'kwcr v1.0.0');
+  assert.equal(version.stdout.trim(), `kwcr v${packageVersion}`);
   const help = run('--help');
   assert.match(help.stdout, /English: --lang en/);
   assert.equal(help.status, 0, help.stderr);

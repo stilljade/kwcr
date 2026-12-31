@@ -1,17 +1,46 @@
 {
   "name": "@stilljade/kwcr",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Physically read-only, evidence-verified Git code review CLI agent with a single runtime dependency.",
   "license": "MIT",
-  "publishConfig": { "access": "public" },
-  "files": ["bin/", "dist/", "schema/", "templates/", "LICENSE", "README.md", "README.zh-CN.md"],
-  "repository": { "type": "git", "url": "git+https://github.com/stilljade/kwcr.git" },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "schema/",
+    "templates/",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stilljade/kwcr.git"
+  },
   "homepage": "https://github.com/stilljade/kwcr#readme",
-  "bugs": { "url": "https://github.com/stilljade/kwcr/issues" },
-  "keywords": ["code-review", "ai-agent", "cli", "git", "sarif", "deepseek", "openai", "static-analysis"],
+  "bugs": {
+    "url": "https://github.com/stilljade/kwcr/issues"
+  },
+  "keywords": [
+    "code-review",
+    "ai-agent",
+    "cli",
+    "git",
+    "sarif",
+    "deepseek",
+    "openai",
+    "anthropic",
+    "static-analysis"
+  ],
   "type": "module",
-  "bin": { "kwcr": "bin/kwcr.mjs" },
-  "engines": { "node": ">=20.19.0" },
+  "bin": {
+    "kwcr": "bin/kwcr.mjs"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc -p tsconfig.build.json",
     "prepack": "npm run build",
@@ -20,6 +49,12 @@
     "test": "node scripts/test.mjs",
     "test:invariants": "node --import tsx --test tests/redblue-invariants.test.ts"
   },
-  "dependencies": { "zod": "^4.0.0" },
-  "devDependencies": { "@types/node": "^22.19.0", "tsx": "^4.20.0", "typescript": "^5.9.0" }
+  "dependencies": {
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
 }
