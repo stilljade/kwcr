@@ -204,14 +204,16 @@ test('strict fixed evidence requires anchor head, delivered IDs, complete guard 
 });
 
 test('loop fails closed on omissions, false evidence, untouched paths, and guessed IDs in the last turn', async () => {
-  const read = call('read_file', { path, side: 'head', startLine: 1, endLine: 1 });
+  const source = view();
+  source.read = async () => code + '\nrun();'.repeat(26);
+  const read = call('read_file', { path, side: 'head', startLine: 1, endLine: 27 });
   const incremental: ReReviewInput = { ...input(), strategy: 'incremental', deltaPaths: [], unchangedPaths: new Set([path]) };
   for (const result of [
     await review(view(), model(submit([])), { reReview: input() }),
     await review(view(), model(submit([fixed([])])), { reReview: input() }),
     await review(view(), model(submit([fixed()])), { reReview: incremental }),
     await review(view([changed('other.ts')]), model(submit([fixed()])), { reReview: input() }),
-    await review(view(), model(read, submit([fixed(['R1'])])), { reReview: input() }),
+    await review(source, model(read, submit([fixed(['R2'])])), { reReview: input() }),
     await review(view(), model(submit([])), { reReview: input([{ ...prior, severity: 'P1' }]), failOn: 'p1' }),
   ]) {
     assert.equal(result.reReview?.resolutions[0].status, 'unverified');
@@ -220,7 +222,8 @@ test('loop fails closed on omissions, false evidence, untouched paths, and guess
   }
   const below = await review(view(), model(submit([])), { reReview: input([{ ...prior, severity: 'P1' }]) });
   assert.equal(below.exitCode, 0);
-  const valid = await review(view(), { complete: async messages => messages.length === 2 ? reply(read) : reply(submit([fixed(['R1'])])) }, { reReview: input() });
+  const valid = await review(source, { complete: async messages => messages.length === 2 ? reply(read) : reply(submit([fixed(['R2'])])) }, { reReview: input() });
+  assert.deepEqual(evidenceFor(valid).get('R2')?.refs, [{ path, side: 'head', line: 27 }]);
   assert.equal(valid.reReview?.resolutions[0].status, 'fixed');
   assert.equal(valid.exitCode, 0);
 });
@@ -523,7 +526,7 @@ test('unchanged anchors require delivered head evidence touching an actual delta
   async function check(deltaPaths: string[], probe: ToolCall | undefined, expected: 'fixed' | 'unverified') {
     const reReview: ReReviewInput = { ...input(), strategy: 'incremental', deltaPaths };
     const result = await review(source, { complete: async messages => probe && messages.length === 2 ? reply(probe)
-      : reply(submit([fixed(['D1', !probe ? 'D2' : probe.name === 'read_file' ? 'R1' : 'S1'])])) }, { reReview });
+      : reply(submit([fixed(['D1', !probe ? 'D2' : JSON.parse(messages.at(-1)!.content!.split('\n')[1]).evidenceId])])) }, { reReview });
     assert.equal(result.reReview?.resolutions[0].status, expected);
     assert.deepEqual([result.status, result.exitCode], expected === 'fixed' ? ['COMPLETE', 0] : ['PARTIAL', 2]);
   }
@@ -580,7 +583,7 @@ test('single incremental loop verifies a carried-over trigger delivered by read_
   let turn = 0;
   const result = await review(view(files), { complete: async () => ++turn === 1
     ? reply(call('read_file', { path, side: 'head', startLine: 1, endLine: 1 }))
-    : reply(submit(undefined, [{ ...draft, evidenceIds: ['R1'] }])) }, {
+    : reply(submit(undefined, [{ ...draft, evidenceIds: ['R2'] }])) }, {
     reReview: { strategy: 'incremental', priorFindings: [], deltaPaths: [files[1].path],
       unchangedPaths: new Set(files.filter(f => f !== files[1]).map(f => f.path)) },
   });

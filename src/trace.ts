@@ -141,6 +141,7 @@ export function createProgress(options: {
       if (!active || stage === 'route') return;
       const data = detail as { files?: unknown; shards?: unknown; shard?: unknown; completed?: unknown; total?: unknown; verifiedFindings?: unknown } | null;
       if (stage === 'diff') {
+        if (data?.shard !== undefined) return;
         const files = Array.isArray(data?.files) ? data.files : [];
         completed = 0;
         totalCount = files.length;

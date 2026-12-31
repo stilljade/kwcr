@@ -59,14 +59,71 @@ type Ref = { path: string; side: 'base' | 'head'; line: number; text?: string };
 export type Evidence = { refs: Ref[]; complete: boolean } & (
   { kind: 'read'; path?: string; text?: string; totalLines?: number } | { kind: 'search'; query?: string; side?: Side; pathPrefix?: string } | { kind: 'diff'; path: string });
 export type Ledger = Map<string, Evidence>;
+export type DeliveredRead = { startLine: number; endLine: number; evidenceId: string; totalLines?: number };
+
+function readCoverage(request: z.infer<typeof schemas.read_file>, ranges: DeliveredRead[]) {
+  const { path, side, startLine } = request;
+  const endLine = Math.min(request.endLine, ranges[0].totalLines ?? request.endLine);
+  if (startLine > endLine) return;
+  const overlaps = ranges.filter(r => r.startLine <= endLine && r.endLine >= startLine)
+    .map(r => ({ startLine: Math.max(startLine, r.startLine), endLine: Math.min(endLine, r.endLine), evidenceId: r.evidenceId }))
+    .sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+  const groups: DeliveredRead[][] = [];
+  for (const range of overlaps) {
+    const group = groups.at(-1), last = group?.at(-1);
+    if (!group || !last || range.startLine > last.endLine + 1) groups.push([range]);
+    else if (range.endLine > last.endLine) {
+      while (group.length > 1 && group.at(-2)!.endLine + 1 >= range.startLine) group.pop();
+      group.push(range);
+    }
+  }
+  const first = groups[0], last = groups.at(-1);
+  const leading = first?.[0].startLine === startLine ? first : [];
+  if (leading.at(-1)?.endLine === endLine) {
+    const evidenceIds = leading.map(r => r.evidenceId);
+    return { evidenceId: evidenceIds[0], evidenceIds, path, side, startLine, endLine, alreadyProvided: true as const,
+      ...(endLine < request.endLine && { totalLines: endLine }),
+      note: 'Requested lines already provided in ' + evidenceIds.join(', ') + '.' };
+  }
+  const trailing = last?.at(-1)?.endLine === endLine ? last : [];
+  if (!leading.length && !trailing.length) return;
+  const trimmedArgs = { path, side, startLine: leading.length ? leading.at(-1)!.endLine + 1 : startLine,
+    endLine: trailing.length ? trailing[0].startLine - 1 : endLine };
+  return { alreadyProvided: false as const, trimmedArgs, alreadyProvidedRanges: [...leading, ...trailing] };
+}
+
+export function providedEvidence(name: string, args: unknown, initialDiffIds: Map<string, string>, deliveredReads: Map<string, DeliveredRead[]>) {
+  if (name === 'get_diff') {
+    const request = schemas.get_diff.safeParse(args);
+    if (!request.success || request.data.offset) return;
+    const { path } = request.data, evidenceId = initialDiffIds.get(path);
+    if (evidenceId) return { evidenceId, path, alreadyProvided: true as const, note: 'Full diff already provided in initial payload as ' + evidenceId + '.' };
+  }
+  if (name === 'read_file') {
+    const request = schemas.read_file.safeParse(args);
+    if (!request.success) return;
+    const ranges = deliveredReads.get(request.data.side + ':' + request.data.path);
+    if (ranges?.length) return readCoverage(request.data, ranges);
+  }
+}
 
 const prefixes = { diff: 'D', read: 'R', search: 'S' } as const;
-function register(ledger: Ledger, evidence: Evidence): string {
+export function nextEvidenceId(ledger: Ledger, kind: Evidence['kind']): string {
   let ordinal = 1;
-  for (const entry of ledger.values()) if (entry.kind === evidence.kind) ordinal++;
-  const id = prefixes[evidence.kind] + ordinal;
+  for (const entry of ledger.values()) if (entry.kind === kind) ordinal++;
+  return prefixes[kind] + ordinal;
+}
+
+function register(ledger: Ledger, evidence: Evidence): string {
+  const id = nextEvidenceId(ledger, evidence.kind);
   ledger.set(id, evidence);
   return id;
+}
+
+export function readEvidence(ledger: Ledger, path: string, side: Side, startLine: number, selected: string[], totalLines: number): string {
+  const refs = selected.map((_, i) => ({ path, side, line: startLine + i }));
+  if (!totalLines) refs.push({ path, side, line: 0 });
+  return register(ledger, { refs, complete: true, kind: 'read', path, totalLines, text: redactText(selected.join('\n')) });
 }
 
 export function covers(ledger: Ledger, ids: string[], anchor: CodeAnchor): boolean {
@@ -95,7 +152,7 @@ export function diffEvidence(ledger: Ledger, file: FileDiff, slice?: { start: nu
 }
 
 type DiffSlice = { path: string; start: number; end: number; total: number };
-type Result = { data: unknown; submission?: Submission; covered?: string; diffSlice?: DiffSlice };
+type Result = { data: object; submission?: Submission; covered?: string; diffSlice?: DiffSlice };
 function diffPage(files: FileDiff[], args: unknown): (ledger: Ledger) => Result {
   const { path, offset = 0 } = schemas.get_diff.parse(args);
   const file = files.find(item => item.path === path && item.status === 'checked');
@@ -159,10 +216,8 @@ Promise<(ledger: Ledger) => Result> {
       const selected = rows.slice(startLine - 1, actualEnd);
       const numbered = selected.map((text, i) => `L${startLine + i}| ${text}`).join('\n');
       if (Buffer.byteLength(numbered) > 160_000) throw new Error('Read exceeds tool budget');
-      const refs = selected.map((_, i) => ({ path, side, line: startLine + i }));
-      if (!rows.length) refs.push({ path, side, line: 0 });
       return ledger => ({ data: {
-        evidenceId: register(ledger, { refs, complete: true, kind: 'read', path, totalLines: rows.length, text: redactText(selected.join('\n')) }),
+        evidenceId: readEvidence(ledger, path, side, startLine, selected, rows.length),
         startLine: rows.length ? startLine : 0, endLine: actualEnd, totalLines: rows.length, truncated: actualEnd < Math.min(endLine, rows.length), text: numbered,
       } });
     }

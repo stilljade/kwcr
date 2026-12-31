@@ -39,7 +39,7 @@ const signed = { type: 'thinking', thinking: 'initial分析', signature: 'signed
 const redacted = { type: 'redacted_thinking', data: 'opaque' };
 const price = { hit: 1, miss: 2, output: 3 };
 
-test('Anthropic SSE assembles indexed blocks, bills cumulative usage and replays signed history with three cache points', async () => {
+test('Anthropic SSE assembles indexed blocks, bills cumulative usage and pins the first user block across signed history', async () => {
   const data = frame('message_start', { message: { usage: {
     input_tokens: 10, output_tokens: 1, cache_read_input_tokens: 20, cache_creation_input_tokens: 5,
   } } }, true) + ping
@@ -85,10 +85,15 @@ test('Anthropic SSE assembles indexed blocks, bills cumulative usage and replays
   assert.deepEqual(bodies[1].messages[1].content.slice(0, 2), [signed, redacted]);
   assert.deepEqual(bodies[2].messages.at(-2).content, [signed, redacted]);
   const cache_control = { type: 'ephemeral' };
+  assert.equal(JSON.stringify(bodies[0]).match(/"cache_control":/g)?.length, 3);
+  assert.deepEqual(bodies[0].messages[0].content, [{ type: 'text', text: 'start', cache_control }]);
+  for (const body of bodies.slice(1)) assert.deepEqual(body.messages[0], bodies[0].messages[0]);
   assert.deepEqual(bodies[1].system, [{ type: 'text', text: 'review', cache_control }]);
   assert.deepEqual(bodies[1].tools[1].cache_control, cache_control);
   assert.deepEqual(bodies[1].messages.at(-1).content[2], { type: 'tool_result', tool_use_id: 'c', content: 'ok', cache_control });
-  assert.equal(JSON.stringify(bodies[1]).match(/"cache_control":/g)?.length, 3);
+  assert.equal(JSON.stringify(bodies[1]).match(/"cache_control":/g)?.length, 4);
+  assert.equal(JSON.stringify(bodies[2]).match(/"cache_control":/g)?.length, 3);
+  assert.deepEqual(bodies[2].messages.at(-1).content, [{ type: 'text', text: 'next', cache_control }]);
 });
 
 test('Anthropic active streams outlive the default request deadline, observe external abort, idle expiry and explicit timeout', async t => {

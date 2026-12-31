@@ -5,11 +5,12 @@ import { ModelError } from '../llm/errors.js';
 import { collectSiblingOutline, collectSymbolHints, findDeletedSymbolRefs, optionalDiff, riskTier, sourceDeletion } from '../repo/symbols.js';
 export { riskTier };
 import { renderDiff } from '../repo/diff.js';
-import { redactPayload, redactText, sanitizeOutbound } from '../security/guard.js';
+import { redactPayload, redactText, sanitizeOutbound, sensitive } from '../security/guard.js';
 import { changesSharedState, selectReviewRoute, type ReviewRoute } from './routing.js';
 import { closeInstruction, fence, fingerprint, sharedStateCheck, systemPrompt } from './prompt.js';
 import { executeShardedReview, exceedsShardThreshold, sizeCheckedDiffs } from './shard.js';
-import { covers, definitions as standardDefinitions, diffEvidence, prepare, toolError, type Ledger, type Submission } from './tools.js';
+import { collectContextSlices, sliceInstruction } from './slicer.js';
+import { covers, definitions as standardDefinitions, diffEvidence, prepare, providedEvidence, toolError, type DeliveredRead, type Ledger, type Submission } from './tools.js';
 import { deduplicate, localFindings, verify } from './verify.js';
 import { chargedTokens, deltaEstimate, inputEstimate, requestTurn, validCacheSplit } from './protocol.js';
 import { finishReReview, headLookup, inspectPriorSecrets, priorCoordinates, redactReview, reReviewDefinitions, reReviewSubmitSchema, reReviewUserNote, selectFocusFiles, type ResolutionDraft } from './rereview.js';
@@ -143,10 +144,14 @@ export async function runSingleReview(
   const ledger: Ledger = new Map(), delivered: Ledger = new Map(), localLedger: Ledger = new Map();
   const findings: Finding[] = [], pending = new Set<string>();
   const answer: { submission?: Submission & { resolutions?: ResolutionDraft[] } } = {};
-  let status: ReviewResult['status'] = 'PARTIAL', spent = 0;
+  let status: ReviewResult['status'] = 'PARTIAL', spent = 0, dedupHits = 0;
   let coverage: FileCoverage[] = [], snapshot: FileDiff[] | undefined, fpPaths: string[] | undefined;
+  const initialDiffIds = new Map<string, string>(), deliveredReads = new Map<string, DeliveredRead[]>();
   const previews = new Map<string, Promise<string>>();
-  const preview: SourceView = !prior || internal?.capture ? source : { ...source, read(path, side, sig) {
+  const preview: SourceView = { ...source, read(path, side, sig) {
+    if (side !== 'head') return source.read(path, side, sig);
+    if (sensitive(path) || source.isExcluded?.(path)) return Promise.reject(new Error('Path unavailable'));
+    if (!prior && !initialDiffIds.has(path)) return source.read(path, side, sig);
     if (!previews.has(path)) previews.set(path, source.read(path, side, sig));
     return previews.get(path)!;
   } };
@@ -173,6 +178,7 @@ export async function runSingleReview(
       danglingRefs ??= deletions.flatMap(d => d.danglingRefs);
     }
     const route = internal?.route ?? selectReviewRoute(files, options, danglingPaths);
+    const exploreCap = !light && options.maxSteps === undefined ? { fast: 2, standard: 4, deep: 6 }[route.tier] : undefined;
     const activeOverride = internal?.modelOverride ?? route.override;
     const forcedModel: ModelOverride = light
       ? { ...(activeOverride?.model && { model: activeOverride.model }), thinking: false }
@@ -190,27 +196,40 @@ export async function runSingleReview(
       } else if (size > bytes) pending.add(file.path);
       else {
         bytes -= size;
+        const evidenceId = diffEvidence(ledger, file);
+        initialDiffIds.set(file.path, evidenceId);
         initial.push({ path: file.path, oldPath: file.oldPath, deleted: file.deleted, fragment: file.fragment,
-          evidenceId: diffEvidence(ledger, file), diff, conditionalExits: light ? undefined : conditionalExits(file) });
+          evidenceId, diff, conditionalExits: light ? undefined : conditionalExits(file) });
       }
     }
     const siblingOutline = light ? [] : await collectSiblingOutline(core, preview, signal);
     const symbolHints = light ? [] : focus?.hints ?? await collectSymbolHints(core, source, signal, undefined, siblingOutline);
-    event({ stage: 'diff', detail: { symbolHints: symbolHints.length, files: coverage, pending: [...pending], deferred, localFindings: findings.length } });
+    const header = (options.lang === 'en' ? englishOutput : '') + `Repository signals: ${repo}\n`
+      + (exploreCap === undefined ? '' : `Explore efficiently (up to ${exploreCap} exploration turn(s) before final submission): batch parallel read_file/search_code calls and call submit_review as soon as evidence is complete.\n`)
+      + (light ? 'Review only the supplied diff. No exploration tools are available.\n'
+        : internal?.siblingPaths ? 'Other changed files in sibling shards are listed below (up to 200). Use read_file/search_code if needed.\n' : '')
+      + (deferred.length ? 'Large low-risk files in deferred were scanned for credentials locally. Use get_diff if needed.\n' : '')
+      + (!light && core.some(changesSharedState) ? sharedStateCheck : '')
+      + (initial.some(f => f.conditionalExits) ? 'Check conditionalExits (sampled head lines). Identify the operation each exit skips. Does the condition outlive the reason to skip? '
+        + 'Compare first use, repeated calls and re-entry with retained state. Distinguish availability from actual consumption. Check who performs the skipped work and cite code.\n' : '')
+      + (context ? `Trusted background (verify against source):\n${context}\n` : '')
+      + (prior ? reReviewUserNote(prior, options.lang) : '');
+    const payload = redactPayload({ symbolHints, files: coverage, initial, pending: [...pending], deferred, siblingOutline, danglingRefs,
+      suspects: internal?.suspects, siblingPaths: internal?.siblingPaths, priorFindings: prior?.priorFindings.map(priorCoordinates), deltaPaths: history?.deltaPaths?.map(sanitizeOutbound) });
     const messages: CanonicalMessage[] = [
       { role: 'system', content: options.lang === 'en' ? englishSystemPrompt : systemPrompt },
-      { role: 'user', content: (options.lang === 'en' ? englishOutput : '') + `Repository signals: ${repo}\n`
-        + (light ? 'Review only the supplied diff. No exploration tools are available.\n'
-          : internal?.siblingPaths ? 'Other changed files in sibling shards are listed below (up to 200). Use read_file/search_code if needed.\n' : '')
-        + (deferred.length ? 'Large low-risk files in deferred were scanned for credentials locally. Use get_diff if needed.\n' : '')
-        + (!light && core.some(changesSharedState) ? sharedStateCheck : '')
-        + (initial.some(f => f.conditionalExits) ? 'Check conditionalExits (sampled head lines). Identify the operation each exit skips. Does the condition outlive the reason to skip? '
-          + 'Compare first use, repeated calls and re-entry with retained state. Distinguish availability from actual consumption. Check who performs the skipped work and cite code.\n' : '')
-        + (context ? `Trusted background (verify against source):\n${context}\n` : '')
-        + (prior ? reReviewUserNote(prior, options.lang) : '')
-        + fence(redactPayload({ symbolHints, files: coverage, initial, pending: [...pending], deferred, siblingOutline, danglingRefs,
-          suspects: internal?.suspects, siblingPaths: internal?.siblingPaths, priorFindings: prior?.priorFindings.map(priorCoordinates), deltaPaths: history?.deltaPaths?.map(sanitizeOutbound) })) },
+      { role: 'user', content: header + fence(payload) },
     ];
+    const closingReserve = reserveOutput + Math.ceil(Buffer.byteLength(closeInstruction) / 2) + 32;
+    const explorationFloor = 1024, initialLimit = Math.floor((maxTokens - closingReserve - explorationFloor) / 2);
+    const contextSlices = light || !initial.length ? [] : await collectContextSlices(preview, {
+      initial: checked.filter(f => initialDiffIds.has(f.path)), files: internal?.allDiffFiles ?? snapshot, symbolHints,
+      budget: Math.min(bytes, 48_000, Math.floor(maxTokens * 0.25), 2 * (initialLimit - inputEstimate(messages, tools))),
+    }, ledger, signal);
+    if (!prior || internal?.capture) previews.clear();
+    if (contextSlices.length) messages[1].content = header + sliceInstruction + fence({ ...payload, contextSlices: redactPayload(contextSlices) });
+    event({ stage: 'diff', detail: { symbolHints: symbolHints.length, contextSlices: contextSlices.length,
+      files: coverage, pending: [...pending], deferred, localFindings: findings.length } });
     const seenIds = new Set<string>(), signatures = new Set<string>();
     for (const { path } of deferred) pending.add(path);
     const closeAtMs = maxDurationMs === undefined ? Infinity
@@ -229,7 +248,15 @@ export async function runSingleReview(
     const spans = new Map<string, [number, number][]>();
     const pages: { path: string; start: number; end: number; total: number }[] = [];
     const stageDelivery = () => {
-      for (const id of stagedIds) delivered.set(id, ledger.get(id)!);
+      for (const id of stagedIds) {
+        const entry = ledger.get(id)!;
+        delivered.set(id, entry);
+        if (entry.kind !== 'read' || !entry.refs.length) continue;
+        const { path, side, line: startLine } = entry.refs[0], key = side + ':' + path;
+        const ranges = deliveredReads.get(key) ?? [];
+        ranges.push({ startLine, endLine: entry.refs.at(-1)!.line, evidenceId: id, totalLines: entry.totalLines });
+        deliveredReads.set(key, ranges);
+      }
       for (const { path, start, end, total } of pages) {
         const next = mergeSpan(spans.get(path) ?? [], start, end);
         spans.set(path, next);
@@ -248,9 +275,9 @@ export async function runSingleReview(
       if (closing) messages.push({ role: 'user', content: instruction });
       let { raw, bound } = estimateInput(messages, forced);
       const remaining = maxTokens - spent;
-      const reserve = bound + reserveOutput + Math.ceil(Buffer.byteLength(closeInstruction) / 2) + 32;
+      const reserve = bound + closingReserve;
       const allowance = closing ? remaining : Math.min(remaining - reserve, Math.floor(maxTokens * 0.85) - spent);
-      if (!closing && (allowance < bound + 1024 || Date.now() - started >= closeAtMs)) return 'close';
+      if (!closing && (allowance < bound + explorationFloor || Date.now() - started >= closeAtMs)) return 'close';
       if (phase === 'close' && remaining - bound < reserveOutput && sentMessages) {
         for (const keep of [sentMessages, 2]) {
           const previous = [...messages.slice(0, keep), { role: 'user' as const, content: instruction }];
@@ -319,12 +346,24 @@ export async function runSingleReview(
           if (call.name === 'submit_review') {
             if (index !== calls.length - 1) throw new Error('Submit as the last tool call');
           } else {
-            const signature = JSON.stringify([call.name, canonical(args)]);
+            const reuse = providedEvidence(call.name, args, initialDiffIds, deliveredReads);
+            const signature = JSON.stringify([call.name, canonical(args), !!reuse?.alreadyProvided]);
             if (signatures.has(signature)) {
               repeated++;
               throw new Error('Repeated tool request. Use existing evidence or request different information.');
             }
             signatures.add(signature);
+            if (reuse?.alreadyProvided) {
+              dedupHits++;
+              return { call, path, apply: () => ({ data: reuse }) };
+            }
+            if (reuse) {
+              const read = await prepare('read_file', reuse.trimmedArgs, source, files, signal);
+              dedupHits++;
+              return { call, path, apply: (ledger: Ledger) => ({
+                data: { ...read(ledger).data, alreadyProvidedRanges: reuse.alreadyProvidedRanges },
+              }) };
+            }
           }
           return { call, path, apply: await prepare(call.name, args, source, files, signal, prior ? reReviewSubmitSchema : undefined) };
         } catch (error) {
@@ -343,7 +382,7 @@ export async function runSingleReview(
           lastSubmitError = redactText(sanitizeOutbound(data.error)).slice(0, 3000);
         }
         const evidenceId = data && typeof data === 'object' && 'evidenceId' in data ? data.evidenceId : undefined;
-        if (typeof evidenceId === 'string') stagedIds.add(evidenceId);
+        if (typeof evidenceId === 'string' && delivered.get(evidenceId) !== ledger.get(evidenceId)) stagedIds.add(evidenceId);
         event({ stage: 'tool', detail: { name: call.name, path, evidenceId, outcome: rejected ? 'rejected' : 'ok' } });
       }
       if (answer.submission) return 'stop';
@@ -359,7 +398,10 @@ export async function runSingleReview(
     const needsSubmission = checked.length > 0 || prior?.priorFindings.some(p => p.category !== 'secret_leak');
     if (needsSubmission) {
       let next: Next = light ? 'force' : 'explore';
-      for (let i = 1; i < maxSteps && next === 'explore'; i++) next = await turnOnce('explore');
+      for (let i = 1; i < maxSteps && next === 'explore'; i++) {
+        if (exploreCap !== undefined && i > exploreCap && !pending.size) break;
+        next = await turnOnce('explore');
+      }
       if (next === 'explore' || next === 'close') next = await turnOnce('close');
       if (next === 'force') next = await turnOnce('force');
       const repairs = lastSubmitError ? 3 : 1;
@@ -442,6 +484,6 @@ export async function runSingleReview(
   else finishReReview(raw, options, snapshot, answer.submission?.resolutions ?? [], delivered, focus?.carried, headLookup(source, fpPaths), source.isExcluded?.bind(source), headKeys);
   const result = redactReview(raw, history);
   registerEvidence(result, ledger);
-  event({ stage: 'final', detail: { status: result.status, exitCode: result.exitCode, coverage: raw.coverage, limitations } });
+  event({ stage: 'final', detail: { status: result.status, exitCode: result.exitCode, coverage: raw.coverage, limitations, dedupHits } });
   return result;
 }

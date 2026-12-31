@@ -142,9 +142,11 @@ test('cross-file trigger and impact require exact code and independent evidence,
   assert.equal(suspected.findings[0]?.status, 'suspected');
   assert.equal(suspected.exitCode, 0);
   const guessed = await review(source, { async complete() {
-    return reply([call('read', 'read_file', { path: 'caller.ts', side: 'head', startLine: 1, endLine: 1 }), submit([draft])]);
+    return reply([call('read', 'read_file', { path: 'caller.ts', side: 'head', startLine: 1, endLine: 1 }),
+      submit([{ ...draft, evidenceIds: [diffId, 'R2'], guardCheck: guard(['R2']) }])]);
   } }, {});
   assert.equal(guessed.status, 'COMPLETE');
+  assert.equal(evidenceFor(guessed).get('R2')?.refs[0].path, 'caller.ts');
   assert.equal(guessed.findings[0]?.status, 'suspected');
 });
 
@@ -753,7 +755,7 @@ test('fingerprint recognizes Kotlin, Swift, Objective-C, Vue, Dart and Android a
 test('cold-start cache split on a ~84K-token initial diff preserves Step 1 tool evidence instead of closing early', async () => {
   const triggerLine = 'return unguarded(id);';
   // Account for the full prompt while keeping the measured input in the original 83–86K window.
-  const padding = Array.from({ length: 1_285 }, (_, i) => ({
+  const padding = Array.from({ length: 1_145 }, (_, i) => ({
     kind: '+' as const, head: i + 2, text: `export const entry_${i} = "${'payload_'.repeat(9)}";`,
   }));
   const callerRows = ['return use(id);', ...Array.from({ length: 80 }, (_, i) => `const helper_${i} = "${'context_'.repeat(8)}";`)];
@@ -778,8 +780,8 @@ test('cold-start cache split on a ~84K-token initial diff preserves Step 1 tool 
     triggerAnchor: { path: 'src/service.ts', side: 'head', startLine: 1, endLine: 1, code: triggerLine },
     impactAnchor: { path: 'src/caller.ts', side: 'head', startLine: 1, endLine: 1, code: 'return use(id);' },
     change: '移除鉴权校验直接调用 unguarded', trigger: '调用方执行 use(id)',
-    impact: '未授权访问服务接口', regression: '基线在入口处有 guarded 保护', evidenceIds: ['D1', 'R1'],
-    guardCheck: { checked: true, evidenceIds: ['R1'], note: '已读取 src/caller.ts 确认无上游鉴权' },
+    impact: '未授权访问服务接口', regression: '基线在入口处有 guarded 保护', evidenceIds: ['D1', 'R2'],
+    guardCheck: { checked: true, evidenceIds: ['R2'], note: '已读取 src/caller.ts 确认无上游鉴权' },
   };
   let turns = 0;
   const result = await review(source, { async complete(messages, tools, _signal, maxOutputTokens) {
@@ -797,7 +799,7 @@ test('cold-start cache split on a ~84K-token initial diff preserves Step 1 tool 
     const toolMessage = messages.find(message => message.role === 'tool');
     assert(toolMessage);
     assert.equal(toolMessage.toolCallId, 'read-caller');
-    assert.match(toolMessage.content ?? '', /"evidenceId":"R1"/);
+    assert.match(toolMessage.content ?? '', /"evidenceId":"R2"/);
     assert(maxOutputTokens > 32_768 && maxOutputTokens < 65_536);
     const response = reply([submit([draft])]);
     return { ...response, usage: { ...response.usage,
@@ -805,7 +807,7 @@ test('cold-start cache split on a ~84K-token initial diff preserves Step 1 tool 
   } }, { maxTokens: 310_000 });
   assert.equal(turns, 2, result.limitations.join('\n'));
   assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
-  assert(evidenceFor(result).has('R1'));
+  assert(evidenceFor(result).has('R2'));
   assert.equal(result.findings.length, 1);
   assert.equal(result.findings[0].status, 'verified');
   assert.equal(result.usage.promptTokens, 169_000);
@@ -820,7 +822,7 @@ test('cold-start cache split on a ~84K-token initial diff preserves Step 1 tool 
         promptTokens: 145_000, cacheHitTokens: 2_000, cacheMissTokens: 143_000, completionTokens: 15_000 } };
     }
     assert.equal(messages.at(-1)?.content, closeInstruction);
-    assert(messages.some(message => message.role === 'tool' && /"evidenceId":"R1"/.test(message.content ?? '')));
+    assert(messages.some(message => message.role === 'tool' && /"evidenceId":"R2"/.test(message.content ?? '')));
     assert(maxOutputTokens >= 16_384 && maxOutputTokens < 32_768);
     return reply([submit([draft])]);
   } }, { maxSteps: 3, maxTokens: 330_000 });
@@ -905,7 +907,7 @@ test('BPE-calibrated billedPrefix + delta funds multi-turn high-cache closing su
     const response = reply([submit()]);
     return { ...response, usage: { ...response.usage,
       promptTokens: 45_600, cacheHitTokens: 45_000, cacheMissTokens: 600, completionTokens: 300 } };
-  } }, { maxTokens: 200_000 });
+  } }, { maxTokens: 200_000, maxSteps: 8 });
   assert.equal(turns, 7);
   assert.equal(completed.status, 'COMPLETE', completed.limitations.join('\n'));
 
@@ -1020,10 +1022,10 @@ test('preflight stays untrusted and parallel tools register evidence in call ord
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   source.read = async (path, side, signal) => {
-    started.push(path);
-    if (path === 'a') await gate;
+    started.push(side + ':' + path);
+    if (path === 'a' && side === 'base') await gate;
     const text = await read(path, side, signal);
-    finished.push(path);
+    finished.push(side + ':' + path);
     if (path === 'b' && started.includes('search')) release();
     return text;
   };
@@ -1038,7 +1040,7 @@ test('preflight stays untrusted and parallel tools register evidence in call ord
   const result = await review(source, { async complete(messages) {
     if (!initial) {
       initial = messages[1].content!;
-      return reply([...['a', 'b'].map(path => call(path, 'read_file', { path, side: 'head', startLine: 1, endLine: 1 })),
+      return reply([...['a', 'b'].map(path => call(path, 'read_file', { path, side: 'base', startLine: 1, endLine: 1 })),
         call('s', 'search_code', { query: 'other', side: 'base', wordBoundary: true, offset: 0 })]);
     }
     for (const m of messages.filter(m => m.role === 'tool')) toolIds.push(m.toolCallId + ':' + JSON.parse(m.content!.split('\n')[1]).evidenceId);
@@ -1046,12 +1048,14 @@ test('preflight stays untrusted and parallel tools register evidence in call ord
   } }, {}, event => { if (event.stage === 'diff') hintCount = (event.detail as { symbolHints: number }).symbolHints; });
   assert.match(initial, /<UNTRUSTED-.*>\n.*"symbolHints":\[\{"symbol":"removedApi".*"path":"a"/);
   assert.equal(hintCount, 1);
-  assert.deepEqual(started, ['a', 'b', 'search']);
-  assert.deepEqual(finished, ['b', 'a']);
-  assert.deepEqual(toolIds, ['a:R1', 'b:R2', 's:S1']);
+  assert.deepEqual(started, ['head:a', 'base:a', 'base:b', 'search']);
+  assert.deepEqual(finished, ['head:a', 'base:b', 'base:a']);
+  assert.deepEqual(toolIds, ['a:R2', 'b:R3', 's:S1']);
   const ledger = evidenceFor(result);
-  assert.deepEqual([...ledger.keys()], ['D1', 'R1', 'R2', 'S1']);
+  assert.deepEqual([...ledger.keys()], ['D1', 'R1', 'R2', 'R3', 'S1']);
   assert.equal(ledger.get('R1')?.refs[0].path, 'a');
+  assert.equal(ledger.get('R1')?.refs[0].side, 'head');
+  assert.equal(ledger.get('R2')?.refs[0].side, 'base');
   assert.equal(ledger.get('S1')?.refs[0].side, 'base');
   assert.deepEqual(result.findings, []);
 });

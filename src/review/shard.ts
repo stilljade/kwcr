@@ -143,7 +143,7 @@ export async function executeShardedReview(
   prepared?: { started: number; signal: AbortSignal; files: FileDiff[]; shards?: Shard[]; focus?: Focus },
 ): Promise<ReviewResult> {
   const started = prepared?.started ?? Date.now();
-  const { maxSteps, maxDurationMs, valid } = reviewBudget(options);
+  const { maxDurationMs, valid } = reviewBudget(options);
   if (!valid) return runSingleReview(source, model, { ...options, shard: false }, emit, external);
   const deadline = maxDurationMs === undefined ? Infinity : started + maxDurationMs;
   const signal = prepared?.signal ?? reviewSignal(external, maxDurationMs);
@@ -156,7 +156,7 @@ export async function executeShardedReview(
   let files = prepared?.files ?? [], fpPaths: string[] = [], shards: Shard[] = [], findings: Finding[] = [], deletions: Deletions = [];
   let checkpoint: ReturnType<typeof openCheckpoint>, fatal = false, budgetGap = false, completed = 0;
   const totalBudget = options.maxTokens ?? Infinity;
-  let totalSpent = 0, inFlightReserved = 0;
+  let totalSpent = 0, inFlightReserved = 0, dedupHits = 0;
   async function schedule(batches: Shard[], concurrency: number, task: (batch: Shard, index: number, limit: number) => Promise<number>, screening = false) {
     const remaining = Math.max(0, totalBudget - totalSpent);
     const slots = Math.min(concurrency, batches.length, Math.max(1, Math.floor(remaining / (screening ? 80_000 : 125_000))));
@@ -321,14 +321,22 @@ export async function executeShardedReview(
           : selectReviewRoute(subset, { ...options, reReview }, danglingPaths, blockerSuspectPaths);
         const shardSource: SourceView = { ...source, limitations: [], read, diff: async () => subset, checkFreshness: async () => true };
         const shardEmit = (ev: ReviewEvent) => {
-          if (!['route', 'turn', 'tool', 'verifier'].includes(ev.stage)) return;
           const detail = ev.detail as Record<string, unknown>;
+          if (ev.stage === 'final') {
+            if (typeof detail.dedupHits === 'number') dedupHits += detail.dedupHits;
+            return;
+          }
+          if (ev.stage === 'diff') {
+            if (detail.contextSlices) event({ stage: 'diff', detail: { shard: index + 1, contextSlices: detail.contextSlices } });
+            return;
+          }
+          if (!['route', 'turn', 'tool', 'verifier'].includes(ev.stage)) return;
           event({ stage: ev.stage, detail: { ...detail, shard: index + 1, ...(typeof detail.evidenceId === 'string' && { evidenceId: prefix + detail.evidenceId }) } });
         };
         let answers: ResolutionDraft[] | undefined, sent: [string, Evidence][] | undefined;
         const result = await runSingleReview(shardSource, model, { ...options, shard: false,
           ...(tier === 2 && bulk && { context: [lightReview, options.context].filter(Boolean).join('\n') }),
-          maxSteps, maxDurationMs: maxDurationMs === undefined ? undefined : Math.max(1, deadline - Date.now()),
+          maxDurationMs: maxDurationMs === undefined ? undefined : Math.max(1, deadline - Date.now()),
           reReview }, shardEmit, signal, {
           route, skipLocal: true, precomputedFiles: subset, allDiffFiles: focus?.all ?? files, precomputedFingerprintPaths: fpPaths,
           shardLimit: limit, sharedBudget: options.maxTokens !== undefined, singleShotNoTools: tier === 2, forceReview: tier !== 2, siblingPaths,
@@ -399,7 +407,7 @@ export async function executeShardedReview(
   const result = redactReview(raw, prior);
   registerEvidence(result, ledger);
   checkpoint?.finish(result);
-  event({ stage: 'final', detail: { status: result.status, exitCode: result.exitCode, shards: shards.length, coverage: raw.coverage, limitations: raw.limitations } });
+  event({ stage: 'final', detail: { status: result.status, exitCode: result.exitCode, shards: shards.length, coverage: raw.coverage, limitations: raw.limitations, dedupHits } });
   return result;
 }
 

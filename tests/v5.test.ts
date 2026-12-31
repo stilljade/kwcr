@@ -133,14 +133,15 @@ test('1. sharded review splits 32-file >150KB multi-module diff, injects sibling
           if (step === 1) {
             return reply([call('read-caller', 'read_file', { path: 'services/api/caller.ts', side: 'head', startLine: 1, endLine: 2 })]);
           }
+          const callerId = JSON.parse(messages.find(m => m.toolCallId === 'read-caller')!.content!.split('\n')[1]).evidenceId;
           const authDraft: Draft = {
             symbolOrKey: 'verifyAdmin', severity: 'P0', category: 'security_auth_injection', attribution: 'introduced',
             triggerAnchor: { path: 'packages/auth/mod_02.ts', side: 'head', startLine: 1, endLine: 1, code: 'export function verifyAdmin(inputValue: string) { return Boolean(inputValue); }' },
             impactAnchor: { path: 'services/api/caller.ts', side: 'head', startLine: 2, endLine: 2, code: 'export const handleAdmin = (tok: string) => verifyAdmin(tok);' },
             change: 'verifyAdmin 仅判断非空字符串而未验签', trigger: '任意非空 token 请求管理接口',
             impact: '攻击者绕过管理员鉴权', regression: '新增无签名校验的鉴权函数被 handleAdmin 调用',
-            evidenceIds: [authDiff.evidenceId, 'R1'],
-            guardCheck: { checked: true, evidenceIds: ['R1'], note: '核查调用方 handleAdmin 无额外鉴权中间件' },
+            evidenceIds: [authDiff.evidenceId, callerId],
+            guardCheck: { checked: true, evidenceIds: [callerId], note: '核查调用方 handleAdmin 无额外鉴权中间件' },
             title: '管理员令牌未验签导致鉴权绕过', recommendation: '校验签名与管理员角色声明',
           };
           return reply([submit([authDraft], '鉴权分片审查完成')]);
@@ -614,12 +615,13 @@ test('5. multi-provider config & clients support OpenAI and Anthropic tool loops
   assert.equal(anRequests[0].headers['x-api-key'], 'an-secret-key');
   assert.equal(anRequests[0].headers['anthropic-version'], '2023-06-01');
   const cache = { type: 'ephemeral' };
-  for (const { body } of anRequests) {
+  for (const [turn, { body }] of anRequests.entries()) {
     assert.match(body.system[0].text, /./);
     assert.deepEqual(body.system, [{ type: 'text', text: body.system[0].text, cache_control: cache }]);
     assert.deepEqual(body.tools.at(-1).cache_control, cache);
     assert.deepEqual(body.messages.at(-1).content.at(-1).cache_control, cache);
-    assert.equal(JSON.stringify(body).match(/"cache_control":/g)?.length, 3);
+    assert.deepEqual(body.messages[0], anRequests[0].body.messages[0]);
+    assert.equal(JSON.stringify(body).match(/"cache_control":/g)?.length, turn === 0 ? 3 : 4);
   }
   assert(anRequests[0].body.tools.every((tool: any) => 'input_schema' in tool && typeof tool.name === 'string'));
   // Consecutive tool replies + closing user prompt must coalesce into a single 'user' turn so roles strictly alternate.
@@ -920,7 +922,7 @@ test('per-shard thinking and step limits respect risk tier and never increase an
     } }, { maxSteps });
     assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
     assert.equal(result.shards, 3);
-    assert.deepEqual(turns, maxSteps === undefined ? [32, 32, 1] : [3, 3, 1]);
+    assert.deepEqual(turns, maxSteps === undefined ? [7, 5, 1] : [3, 3, 1]);
   }
 });
 
@@ -948,7 +950,7 @@ test('a sibling trigger must be changed and covered by evidence delivered to the
     triggerAnchor, impactAnchor: { ...triggerAnchor, path: consumer, code: head[consumer].trimEnd() },
     symbolOrKey: 'items', category: 'logic_null_bounds', severity: 'P1', attribution: 'introduced',
     title: 'Empty list dereference', change: 'Default list is empty', trigger: 'Read the first item', impact: 'Read fails',
-    regression: 'Base supplied a default item', recommendation: 'Check list length', evidenceIds: ['D1', 'R1'],
+    regression: 'Base supplied a default item', recommendation: 'Check list length', evidenceIds: ['D1', 'R2'],
     guardCheck: { checked: false, evidenceIds: [], note: 'No guard at the call site' },
   };
   const uncited = { ...draft, symbolOrKey: 'uncited', evidenceIds: ['D1'] };
@@ -968,7 +970,7 @@ test('a sibling trigger must be changed and covered by evidence delivered to the
       { ...draft, symbolOrKey: 'unchanged', triggerAnchor: { ...triggerAnchor, startLine: 8, endLine: 8, code: unchangedCode } },
       uncited,
       { ...draft, symbolOrKey: 'first', category: 'contract_ref_break', triggerAnchor: draft.impactAnchor,
-        impactAnchor: triggerAnchor, evidenceIds: ['D1', 'S1'], guardCheck: { checked: true, evidenceIds: ['R2'], note: 'Inspected the caller' } },
+        impactAnchor: triggerAnchor, evidenceIds: ['D1', 'S1'], guardCheck: { checked: true, evidenceIds: ['R1'], note: 'Inspected the caller' } },
     ])]);
   } }, {}, event => {
     if (event.stage !== 'verifier') return;
@@ -980,7 +982,7 @@ test('a sibling trigger must be changed and covered by evidence delivered to the
   assert.deepEqual(Object.fromEntries(result.findings.map(finding => [finding.symbolOrKey, finding.status])), {
     items: 'verified', unchanged: 'suspected', first: 'verified',
   });
-  assert.deepEqual(result.findings.find(finding => finding.symbolOrKey === 'items')?.evidenceIds, ['S2-D1', 'S2-R1']);
+  assert.deepEqual(result.findings.find(finding => finding.symbolOrKey === 'items')?.evidenceIds, ['S2-D1', 'S2-R2']);
 });
 
 test('default sharding has no wall-clock cap across two waves of eight workers', async t => {

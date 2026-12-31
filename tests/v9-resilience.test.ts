@@ -259,21 +259,22 @@ test('V10-P1 shared deadline includes preflight and earlier shards, with no time
 
 test('V10-P1 fifteen distinct reads precede submission and a 600-line window still obeys 160 KB', async () => {
   const view = source();
-  view.read = async () => Array.from({ length: 601 }, (_, i) => 'line ' + (i + 1)).join('\n');
+  view.read = async () => Array.from({ length: 627 }, (_, i) => 'line ' + (i + 1)).join('\n');
   let step = 0;
   const result = await review(view, { async complete(messages, _tools, _signal, _output, attempts) {
     assert(!messages.some(m => m.content === closeInstruction));
     assert(attempts! >= 3 && attempts! <= 5);
     if (++step === 2) {
       const first = messages.at(-1)!.content!;
-      assert.match(first, /"endLine":600,"totalLines":601,"truncated":true/);
-      assert(first.includes('L600| line 600') && !first.includes('L601|'));
+      assert.match(first, /"startLine":27,"endLine":626,"totalLines":627,"truncated":true/);
+      assert(first.includes('L626| line 626') && !first.includes('L627|'));
+      assert.equal(first.match(/L\d+\| line /g)?.length, 600);
     }
     const next = step === 16 ? submit() : call('r' + step, 'read_file',
-      { path: 'app.ts', side: 'head', startLine: step, endLine: step === 1 ? 601 : step });
+      { path: 'app.ts', side: 'head', startLine: step, endLine: step === 1 ? 627 : step });
     const reply = turn(next);
     return { ...reply, usage: { ...reply.usage, promptTokens: 20_000, completionTokens: 100 } };
-  } }, {});
+  } }, { maxSteps: 32 });
   assert.deepEqual([result.status, result.usage.requests, step], ['COMPLETE', 16, 16]);
   view.read = async () => ('字'.repeat(90) + '\n').repeat(600);
   await assert.rejects(invoke('read_file', { path: 'app.ts', side: 'head', startLine: 1, endLine: 600 }, view, [], new Map()), /Read exceeds tool budget/);
@@ -477,7 +478,7 @@ async function checkContractRead(extension: string, symbol: string, text: string
   const view = source([added(caller.path, caller.code)]);
   view.read = async name => name === path ? text : caller.code;
   const claim: Draft = { ...draft(caller), category: 'contract_ref_break', symbolOrKey: symbol,
-    title: '调用与声明不匹配', evidenceIds: ['D1', 'R1'], guardCheck: { checked: true, evidenceIds: ['R1'], note: '已核对仓内声明' } };
+    title: '调用与声明不匹配', evidenceIds: ['D1', 'R2'], guardCheck: { checked: true, evidenceIds: ['R2'], note: '已核对仓内声明' } };
   let checks;
   const result = await review(view, { complete: async messages => messages.some(m => m.role === 'tool') ? turn(submit([claim]))
     : turn(call('read', 'read_file', { path, side: 'head', startLine: 1, endLine: text.split('\n').length })) }, { failOn: 'p1' }, event => {

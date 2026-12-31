@@ -267,8 +267,12 @@ function anthropicWire(messages: readonly CanonicalMessage[], tools: readonly To
   }
   const cache_control = { type: 'ephemeral' };
   const lastUser = converted.findLast(m => m.role === 'user');
-  const lastBlock = lastUser?.content.findLast(b => b.type === 'text' ? b.text : b.type === 'tool_result' && b.content);
-  if (lastBlock) lastBlock.cache_control = cache_control;
+  const pin = (message: typeof converted[number]) => {
+    const block = message.content.findLast(b => b.type === 'text' ? b.text : b.type === 'tool_result' && b.content);
+    if (block) block.cache_control = cache_control;
+  };
+  if (lastUser) pin(lastUser);
+  if (converted.length > 1 && converted[0].role === 'user' && converted[0] !== lastUser) pin(converted[0]);
   return {
     system: system ? [{ type: 'text', text: system, cache_control }] : undefined,
     messages: converted,

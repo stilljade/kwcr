@@ -86,7 +86,7 @@ test('changed conditional exits are pointed out by delivered line number without
   assert.deepEqual(initial[0].conditionalExits, [1, 3]);
 });
 
-test('every tier-1 shard keeps the full review budget regardless of conditional exits', async () => {
+test('every tier-1 shard keeps the explicit review budget regardless of conditional exits', async () => {
   const files: FileDiff[] = Array.from({ length: 19 }, (_, i) => ({
     path: i < 10 ? `src/part${i}.ts` : `tests/part${i}.test.ts`, status: 'checked', deleted: false,
     lines: [{ kind: '+', head: 1, text: i === 3 ? 'if (flag) return;' : 'run();' }],
@@ -103,7 +103,7 @@ test('every tier-1 shard keeps the full review budget regardless of conditional 
     const args = closing ? { findings: [], summary: '' } : { path, side: 'head', startLine: line, endLine: line };
     return { stopReason: 'tool_calls', usage: { ...emptyUsage(), requests: 1, promptTokens: 400, completionTokens: 60 },
       message: { role: 'assistant', content: null, toolCalls: [{ id: 't' + line, name: closing ? 'submit_review' : 'read_file', arguments: JSON.stringify(args) }] } };
-  } }, {});
+  } }, { maxSteps: 32 });
   assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
   assert.equal(result.shards, 3);
   assert.deepEqual(turns, { guarded: 32, routine: 32, tests: 1 });
@@ -159,7 +159,7 @@ test('repairing citations requires explicit confirmation from the model and neve
   const other = 'lib/paint.ts';
   const impactAnchor = { ...anchor, path: other };
   const issue = { ...finding, impactAnchor };
-  const withRead = { ...issue, evidenceIds: ['D1', 'R1'] };
+  const withRead = { ...issue, evidenceIds: ['D1', 'R2'] };
   for (const mode of ['confirm', 'absent', 'invented', 'different', 'shifted', 'removed', 'failure', 'silence']) {
     let turns = 0;
     const result = await runSingleReview(source, { async complete(messages) {
@@ -170,12 +170,12 @@ test('repairing citations requires explicit confirmation from the model and neve
       if (turns === 1 && mode !== 'absent') return send('read_file', { path: other, startLine: 1, endLine: 1, side: 'head' });
       if (turns === 2 || mode === 'absent') return send('submit_review', { findings: [issue], summary: 'original' });
       assert.equal(turns, 3);
-      assert.match(messages.at(-1)!.content!, /impactAnchor.*R1/);
+      assert.match(messages.at(-1)!.content!, /impactAnchor.*R2/);
       assert(!messages.at(-1)!.content!.includes(other));
       if (mode === 'failure') throw new Error('Unavailable');
       const edit = mode === 'different' ? { ...withRead, severity: 'P0' }
         : mode === 'shifted' ? { ...withRead, impactAnchor: { ...impactAnchor, startLine: 5, endLine: 5 } }
-        : mode === 'removed' ? { ...withRead, evidenceIds: ['R1'] }
+        : mode === 'removed' ? { ...withRead, evidenceIds: ['R2'] }
         : mode === 'invented' ? { ...withRead, evidenceIds: ['D1', 'Z1'] } : withRead;
       return send('submit_review', { findings: mode === 'silence' ? [] : [edit], summary: 'replacement' });
     } }, { failOn: 'p1' });
@@ -185,7 +185,7 @@ test('repairing citations requires explicit confirmation from the model and neve
     assert.equal(result.summary, 'original');
     assert.equal(result.findings.length, 1);
     assert.equal(result.findings[0].severity, 'P1');
-    assert.deepEqual(result.findings[0].evidenceIds, confirmed ? ['D1', 'R1'] : ['D1']);
+    assert.deepEqual(result.findings[0].evidenceIds, confirmed ? ['D1', 'R2'] : ['D1']);
     assert.equal(result.findings[0].status, confirmed ? 'verified' : 'suspected');
     assert.equal(result.exitCode, confirmed ? 1 : 0);
   }

@@ -347,14 +347,17 @@ test('resume restores evidence, redacts credentials, charges only missing units 
   }
   const body = readFileSync(path, 'utf8');
   assert(!body.includes(synthetic.access));
-  assert.equal(JSON.parse(body).units.find(({ id }: { id: string }) => id.startsWith('deep-')).data.evidenceEntries.length, 9);
+  const saved = JSON.parse(body).units.find(({ id }: { id: string }) => id.startsWith('deep-')).data.evidenceEntries;
+  assert.deepEqual(saved.map(([, entry]: [string, { kind: string }]) => entry.kind), [...Array(9).fill('diff'), ...Array(9).fill('read')]);
   const stale = join(dir, 'c'.repeat(16) + '-' + 'd'.repeat(64) + '.json');
   writeFileSync(stale, '{}', { mode: 0o600 });
   utimesSync(stale, new Date(0), new Date(0));
   const next = await review(source, model, { ...options, resume: true });
   assert.deepEqual([next.status, next.usage.requests, next.usage.promptTokens, next.usage.estimatedCostUsd], ['COMPLETE', 2, 200, 0.02]);
   assert.deepEqual(seen.flat().sort(), names(await source.diff()).sort());
-  assert.equal(evidenceFor(next).size, 27);
+  const restored = [...evidenceFor(next).values()];
+  assert.equal(restored.length, 54);
+  for (const kind of ['diff', 'read']) assert.equal(restored.filter(entry => entry.kind === kind).length, 27);
   assert.deepEqual(readdirSync(dir), []);
 });
 
@@ -419,7 +422,9 @@ test('oversized code and resource shards keep original line numbers and require 
   assert.equal(sizes.length, 6);
   assert.equal(seen.size, 456);
   assert.equal(finished.usage.requests, 5);
-  assert([...evidenceFor(finished).values()].every(entry => !entry.complete));
+  const fragments = [...evidenceFor(finished).values()].filter(entry => entry.kind === 'diff');
+  assert.equal(fragments.length, 6);
+  assert(fragments.every(entry => !entry.complete));
 });
 
 test('resume restores static and triage decisions without a repeated search or screen, even with no prior deep result', async t => {
@@ -543,7 +548,7 @@ test('R3 over 20 shards preserves full exploration across all production shards,
     if (messages.at(-1)?.role === 'user' && messages.length > 2) assert.equal(n, 32);
     return { ...answer(), message: { role: 'assistant' as const, content: null,
       toolCalls: [{ id: 'list' + n, name: 'list_files', arguments: JSON.stringify({ offset: n }) }] } };
-  } }, { deep: true, resume: true });
+  } }, { deep: true, resume: true, maxSteps: 32 });
   assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
   assert(result.shards! > 20);
   assert.equal(forced.size, result.shards);

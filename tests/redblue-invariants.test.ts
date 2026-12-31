@@ -32,6 +32,7 @@ const reply = (...toolCalls: ToolCall[]) => ({
   message: { role: 'assistant' as const, content: null, toolCalls }, stopReason: 'tool_calls' as const, usage: { ...emptyUsage(), requests: 1 },
 });
 const promptPriors = (text: string): PriorFinding[] => JSON.parse(text.split(/<UNTRUSTED-[a-f0-9]+>\n/)[1].split('\n')[0]).priorFindings ?? [];
+const toolEvidence = (text: string): string => JSON.parse(text.split('\n')[1]).evidenceId;
 function draft(path: string, line = 1, severity: Finding['severity'] = 'P0', code = 'return rows[0].id;'): Draft {
   const anchor = { path, side: 'head' as const, startLine: line, endLine: line, code };
   return { triggerAnchor: anchor, impactAnchor: anchor, category: 'logic_null_bounds', severity, symbolOrKey: 'rows', attribution: 'introduced',
@@ -106,7 +107,8 @@ test('R01: an overflow P1 is always reported and blocks only at failOn p1', asyn
 test('R02: only cited head lines can confirm a fix at app.ts:90, including disjoint diff hunks', async t => {
   const path = 'app.ts', issue = draft(path, 90);
   const rows = Array.from({ length: 180 }, (_, i) => i === 89 ? issue.triggerAnchor.code : '// line ' + (i + 1));
-  const repo = initializeFixture({ base: {}, head: { [path]: rows.join('\n') } });
+  const baseRows = rows.with(89, 'return rows[0]?.id;');
+  const repo = initializeFixture({ base: { [path]: baseRows.join('\n') }, head: { [path]: rows.join('\n') } });
   t.after(repo.cleanup);
   const initial = await review(await createSource(repo.root, { mode: 'staged' }), { complete: async () => reply(submit(undefined, [issue])) }, {});
   const priorFindings = sanitizePriorFindings(initial.findings);
@@ -115,9 +117,12 @@ test('R02: only cited head lines can confirm a fix at app.ts:90, including disjo
     const head = repo.storeSnapshot({ [path]: rows.join('\n') }, 'edit', [repo.head]);
     const source = await createSource(repo.root, { mode: 'range', base, head });
     const reReview = { strategy: 'incremental' as const, priorFindings, ...await source.inspectDelta!(repo.head) };
-    const id = tool.name === 'read_file' ? 'R1' : 'D1';
-    const answer = submit([{ prevId: priorFindings[0].id, status: 'fixed', evidenceIds: [id], note: 'Resolved.' }]);
-    const result = await review(source, { complete: async messages => reply(messages.length === 2 ? tool : answer) }, { reReview });
+    let id = '';
+    const result = await review(source, { complete: async messages => {
+      if (messages.length === 2) return reply(tool);
+      id = toolEvidence(messages.at(-1)!.content!);
+      return reply(submit([{ prevId: priorFindings[0].id, status: 'fixed', evidenceIds: [id], note: 'Resolved.' }]));
+    } }, { reReview });
     const refs = evidenceFor(result).get(id)!.refs;
     assert.equal(refs.some(r => r.side === 'head' && r.line === 90), expected === 'fixed');
     assert.equal(result.reReview?.resolutions[0].status, expected);
@@ -141,14 +146,17 @@ test('R02: only a head read near the new end can confirm removal of a missing ta
   const path = 'app.ts', issue = draft(path, 90);
   const rows = Array.from({ length: 100 }, (_, i) => i === 89 ? issue.triggerAnchor.code : '// line ' + (i + 1));
   const snapshot = (count: number) => ({ [path]: rows.slice(0, count).join('\n') });
-  const repo = history(t, snapshot(100), snapshot(20));
+  const repo = history(t, snapshot(100), snapshot(80));
   const first = await repo.run(repo.head, { complete: async () => reply(submit(undefined, [issue])) });
   assert.equal(first.findings[0].status, 'verified');
   for (const [count, line, fixed] of [[29, null, false], [65, 1, false], [65, 4, false], [65, 5, true], [65, 65, true], [0, 1, true]] as const) {
     const head = repo.storeSnapshot(snapshot(count), 'remove tail', [repo.head]);
     const probe = line ? call('read_file', { path, side: 'head', startLine: line, endLine: line }) : call('get_diff', { path });
-    const answer = submit([{ prevId: first.findings[0].id, status: 'fixed', evidenceIds: [line ? 'R1' : 'D1'], note: 'Tail removed' }]);
-    const result = await repo.run(head, { complete: async messages => reply(messages.length === 2 ? probe : answer) }, first);
+    const result = await repo.run(head, { complete: async messages => {
+      if (messages.length === 2) return reply(probe);
+      const evidenceIds = [toolEvidence(messages.at(-1)!.content!)];
+      return reply(submit([{ prevId: first.findings[0].id, status: 'fixed', evidenceIds, note: 'Tail removed' }]));
+    } }, first);
     assert.deepEqual([result.reReview?.resolutions[0].status, result.status, result.exitCode], fixed ? ['fixed', 'COMPLETE', 0] : ['unverified', 'PARTIAL', 2]);
   }
 });
@@ -162,8 +170,11 @@ test('R02: a changed SQL index can protect an unchanged caller', async t => {
   const priorFindings = sanitizePriorFindings(item.priorReport.findings), prior = priorFindings[0];
   const reReview = { strategy: 'incremental' as const, priorFindings, ...await source.inspectDelta!(repo.head) };
   const read = call('read_file', prior.impactAnchor);
-  const answer = submit([{ prevId: prior.id, status: 'fixed', evidenceIds: ['R1', 'D1'], note: 'Unique index on request_id.' }]);
-  const result = await review(source, { complete: async messages => reply(messages.length === 2 ? read : answer) }, { reReview });
+  const result = await review(source, { complete: async messages => {
+    if (messages.length === 2) return reply(read);
+    const evidenceIds = [toolEvidence(messages.at(-1)!.content!), 'D1'];
+    return reply(submit([{ prevId: prior.id, status: 'fixed', evidenceIds, note: 'Unique index on request_id.' }]));
+  } }, { reReview });
   assert(evidenceFor(result).get('D1')!.refs.some(r => r.side === 'head' && r.path === item.extraReads[0]));
   assert.deepEqual([result.reReview?.resolutions[0].status, result.status, result.exitCode], ['fixed', 'COMPLETE', 0]);
 });
