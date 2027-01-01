@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +23,11 @@ const labToken = 'glpat-' + randomBytes(18).toString('hex');
 const hubToken = 'github_pat_' + randomBytes(20).toString('hex');
 const secret = randomBytes(15).toString('hex');
 const secrets = [labToken, hubToken, secret];
+function assertStateFile(file: string) {
+  const stat = lstatSync(file);
+  assert(stat.isFile());
+  if (process.platform !== 'win32') assert.equal(stat.mode & 0o777, 0o600);
+}
 function safe(text: string) {
   for (const value of [...secrets, Buffer.from('oauth2:' + labToken).toString('base64'), Buffer.from('x-access-token:' + hubToken).toString('base64')]) {
     assert(!text.includes(value), 'credential leaked');
@@ -115,7 +120,7 @@ test('owner-only platform settings, empty defaults, host isolation, PAT and sign
   assert.equal(config.platforms.gitlab.dryRun, true);
   assert.deepEqual([config.serve.host, config.serve.port, config.serve.concurrency, config.serve.skipDraft], ['127.0.0.1', 8787, 3, true]);
   saveConfig(env, file);
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assertStateFile(file);
   safe(JSON.stringify(loadConfig(file, {})));
   assert.equal(loadConfig(file, { KWCR_GITLAB_HOST: 'other.example.invalid' }).platforms.gitlab.token, '');
   assert.throws(() => saveConfig({ KWCR_GITHUB_HOST: 'http://not-local.invalid' }, file));
@@ -123,8 +128,11 @@ test('owner-only platform settings, empty defaults, host isolation, PAT and sign
   for (const name of ['KWCR_GITLAB_WEBHOOK_SECRET=', '"webhookSecret":"', 'X-Gitlab-Token: ', 'X-Hub-Signature-256: sha256=']) {
     safe(redactText([labToken, hubToken, name + secret + '"'].join(' ')));
   }
-  chmodSync(file, 0o644);
-  assert.throws(() => loadConfig(file, {}), /0600/);
+  assert.throws(() => loadConfig(dir, {}));
+  if (process.platform !== 'win32') {
+    chmodSync(file, 0o644);
+    assert.throws(() => loadConfig(file, {}), /0600/);
+  }
 });
 
 test('HTTP admission rejects invalid signatures, unrelated events, group prefix lookalikes and WIP before work', async t => {
@@ -155,7 +163,7 @@ test('queue restart recovers in-flight work and verifies competing queued revisi
   a.enqueue(job(2));
   a.enqueue(job(2, 2));
   a.close();
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assertStateFile(file);
   const restored: Job[] = [];
   const b = new ReviewQueue(file, {}, async j => restored.push(j), async () => sha(2));
   await until(() => b.health().completed === 2);

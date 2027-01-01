@@ -7,6 +7,8 @@ import { decodeKey, selectAction, reduceSelection } from '../src/interactive.js'
 import { redactFeedback } from '../src/security/guard.js';
 import { displayWidth } from '../src/ui.js';
 
+const defaultFeedback = 'https://kwcr-error-relay.error-relay-worker.workers.dev/feedback';
+
 test('feedback strips complete home and network paths including spaced components', () => {
   const paths = [
     '~/.kwcr.env', '/root/.ssh/id_rsa', ['', 'Users', 'My Name', 'secret'].join('/'),
@@ -88,7 +90,7 @@ test('CLI feedback is explicit, redacted and reports failures', async () => {
     globalThis.fetch = async (url, init) => {
       writeSync(3, url + ' ' + init.body + '\\n');
       if (url.endsWith('/slow')) throw new DOMException('timeout', 'TimeoutError');
-      return new Response(null, { status: url === '${base}/feedback' ? 204 : 502 });
+      return new Response(null, { status: ['${base}/feedback', '${defaultFeedback}'].includes(url) ? 204 : 502 });
     };
   `);
   const run = async (args: string[], env = {}) => {
@@ -111,23 +113,34 @@ test('CLI feedback is explicit, redacted and reports failures', async () => {
   assert.equal(success.data.ok, true);
   assert.match(requests[0], /\/feedback .*issue.*handle/);
   assert.doesNotMatch(requests[0], /xxxx|private|Users|glpat|ghp_/);
-  const absent = await run(args);
-  assert.equal(absent.code, 3);
-  assert.match(absent.output, /配置.*GitHub Issues/);
+  const defaults = await run(args);
+  assert.equal(defaults.code, 0);
+  assert.equal(defaults.data.ok, true);
+  assert.equal(requests[1].split(' ')[0], defaultFeedback);
+  assert.doesNotMatch(requests[1], /xxxx|private|Users|glpat|ghp_/);
   assert.match((await run([])).output, /--message/);
+  const invalid = await run(args, { KWCR_FEEDBACK_URL: 'invalid' });
+  assert.equal(invalid.code, 3);
+  assert.match(invalid.output, /反馈地址无效/);
   const failed = await run(args, { KWCR_ERROR_REPORT_URL: base, KWCR_FEEDBACK_URL: base + '/custom' });
   assert.equal(failed.code, 3);
   assert.match(failed.output, /502/);
+  assert.doesNotMatch(failed.output, /github\.com/);
+  assert.equal(requests[2].split(' ')[0], base + '/custom');
   const slow = await run(args, { KWCR_FEEDBACK_URL: base + '/slow', KWCR_LANG: 'en' });
   assert.equal(slow.code, 3);
   assert.match(slow.output, /timed out/);
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 4);
 });
 
-for (const lang of ['zh', 'en']) test('80x24 feedback Esc and submit in ' + lang, async t => {
+for (const lang of ['zh', 'en']) test('80x24 default feedback cancel, failure and submit in ' + lang, async t => {
+  const env = process.env;
+  process.env = { PATH: env.PATH, KWCR_NO_TELEMETRY: '1' };
+  t.after(() => { process.env = env; });
   const post = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 204 }));
-  const config = loadConfig(undefined, { KWCR_LANG: lang, DEEPSEEK_API_KEY: 'fixture', KWCR_ERROR_REPORT_URL: 'http://127.0.0.1/report' });
-  const answers = ['\x1b', 'discard', '\x1b', 'idea', 'handle'];
+  post.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+  const config = loadConfig('tests/missing-feedback.env', { KWCR_LANG: lang, DEEPSEEK_API_KEY: 'fixture' });
+  const answers = ['\x1b', 'discard', '\x1b', 'try', '', 'idea', 'handle'];
   let attempt = 0;
   await selectAction(config, async () => answers.shift()!, () => assert.fail(), {
     columns: 80, rows: 24,
@@ -145,7 +158,9 @@ for (const lang of ['zh', 'en']) test('80x24 feedback Esc and submit in ' + lang
       if (!attempt) assert.equal(frame.action!('s', 0), 'draw');
       const screen = render();
       assert(screen.includes(lang === 'zh' ? '意见反馈' : 'Feedback'));
-      if (attempt === 4) {
+      if (attempt === 3) assert.equal(post.mock.calls.length, 0);
+      if (attempt === 4) assert.match(screen, /503.*https:\/\/github\.com\/stilljade\/kwcr\/issues/);
+      if (attempt === 5) {
         assert.match(screen, /已发送|Feedback sent/);
         return;
       }
@@ -153,7 +168,9 @@ for (const lang of ['zh', 'en']) test('80x24 feedback Esc and submit in ' + lang
       return frame.action!(decodeKey('f'), 0) as number;
     },
   });
-  assert.equal(post.mock.calls.length, 1);
-  const [, init] = post.mock.calls[0].arguments as unknown as [string, RequestInit];
+  assert.equal(post.mock.calls.length, 2);
+  const [url, init] = post.mock.calls[1].arguments as unknown as [string, RequestInit];
+  assert.equal(url, defaultFeedback);
+  assert.equal(init.method, 'POST');
   assert.match(String(init.body), /"ux".*idea.*handle/);
 });

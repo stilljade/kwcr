@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`kwcr` v1.1.0 · Node.js ≥20.19.0 · Git ≥2.45 · macOS / Linux / Windows · 1 runtime dependency · [MIT](LICENSE)
+`kwcr` v1.3.1 · Node.js ≥20.19.0 · Git ≥2.45 · macOS / Linux / Windows · 1 runtime dependency · [MIT](LICENSE)
 
 **Review a Git change and check the evidence.** KWCR verifies the model’s citations against source lines, shows where a regression starts and where it matters, and returns a CI exit code.
 
@@ -35,6 +35,7 @@ Run `kwcr` or `npx @stilljade/kwcr` in a terminal. Chinese is the default. Press
 | Dashboard | Arrows or **Tab** select Branch, Working tree, Staged, Latest commit or Compare. **b** cycles branch bases. **Enter** starts, **Esc** stops, **q** quits. |
 | Diff | **Space** previews changes. **↑ ↓** selects files, **Enter** expands or folds a diff. When expanded, **↑ ↓** scrolls and **← →** switches files. **Esc** goes back. |
 | Settings | **m** models, **t** thinking effort, **r** repository, **s** settings. `KWCR_NO_ANIMATION=1` skips startup animation. |
+| Feedback | Press **f** on the dashboard or in Settings, choose a category and write a message. Contact details are optional. Press **Enter** to submit or **Esc** to cancel. No feedback URL is required. |
 | Results | **↑ ↓** selects a finding, **Enter** opens evidence, **Space** opens the full report. Use **PgUp/PgDn**, **Home/End** and **Esc**. **r** retries from the overview, **v** reopens results from the dashboard. |
 
 ### Providers

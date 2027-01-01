@@ -9,6 +9,7 @@ import { postReport } from './telemetry-post.js';
 type Context = { command?: string; detached?: boolean };
 type Config = Partial<Parameters<typeof configSecrets>[0]> & { telemetry?: { errorReporting?: boolean; endpoint?: string } };
 const defaultEndpoint = 'https://kwcr-error-relay.error-relay-worker.workers.dev/report';
+const reportEndpoint = (config: Config) => process.env.KWCR_ERROR_REPORT_URL?.trim() || config.telemetry?.endpoint?.trim() || defaultEndpoint;
 export const telemetryDisabled = () => /^(1|true)$/i.test(process.env.KWCR_NO_TELEMETRY?.trim() ?? '');
 const commands = new Set(['check', 'eval', 'platform', 'serve', 'interactive']);
 const names = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'ZodError', 'TimeoutError', 'AggregateError']);
@@ -41,9 +42,7 @@ export function sanitizeErrorReport(error: unknown, context: Context, known: str
 export function reportCliError(error: unknown, context: Context, config: Config) {
   try {
     if (telemetryDisabled() || config.telemetry?.errorReporting !== true) return;
-    const url = process.env.KWCR_ERROR_REPORT_URL?.trim() || config.telemetry.endpoint || defaultEndpoint;
-    if (!url) return;
-    const endpoint = safeEndpoint(url).href;
+    const endpoint = safeEndpoint(reportEndpoint(config)).href;
     const body = JSON.stringify(sanitizeErrorReport(error, context, configSecrets({ ...config, apiKey: config.apiKey ?? '' })));
     if (Buffer.byteLength(body) > 8192) return;
     if (!context.detached) return postReport(endpoint, body);
@@ -66,13 +65,8 @@ export async function feedback(config: Config, input: Feedback, t: (zh: string, 
   let { category, message, contact } = input;
   if (message === undefined && !ask) throw new Error('非交互模式需要 --message / --message is required outside a TTY');
   const direct = process.env.KWCR_FEEDBACK_URL?.trim();
-  const url = direct || process.env.KWCR_ERROR_REPORT_URL?.trim() || config.telemetry?.endpoint?.trim();
-  if (!url) {
-    const zh = '请配置 KWCR_FEEDBACK_URL 或前往 GitHub Issues', en = 'Set KWCR_FEEDBACK_URL or use GitHub Issues';
-    throw new Error(choose ? t(zh, en) : zh + ' / ' + en);
-  }
   let endpoint: URL;
-  try { endpoint = safeEndpoint(url); } catch { throw new Error(t('反馈地址无效', 'Invalid feedback endpoint')); }
+  try { endpoint = safeEndpoint(direct || reportEndpoint(config)); } catch { throw new Error(t('反馈地址无效', 'Invalid feedback endpoint')); }
   if (!direct) endpoint.pathname = endpoint.pathname.replace(/(?:\/(?:report|feedback))?\/*$/, '') + '/feedback';
   if (message === undefined && ask) {
     if (category === undefined) {
@@ -105,15 +99,17 @@ export async function feedback(config: Config, input: Feedback, t: (zh: string, 
 
 async function postFeedback(endpoint: URL, body: string, t: (zh: string, en: string) => string, signal?: AbortSignal) {
   const timeout = AbortSignal.timeout(8000);
-  const failed = t('反馈发送失败', 'Feedback delivery failed');
+  const failed = t('反馈发送失败', 'Feedback failed');
+  const issues = endpoint.origin === new URL(defaultEndpoint).origin ? ' · https://github.com/stilljade/kwcr/issues' : '';
   let response: Response;
   try {
     response = await fetch(endpoint.href, { method: 'POST', body, redirect: 'error',
       headers: { 'content-type': 'application/json' }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     await response.body?.cancel();
   } catch (error) {
-    throw new Error(timeout.aborted || error instanceof Error && error.name === 'TimeoutError' ? t('反馈发送超时', 'Feedback timed out') : failed);
+    const timedOut = timeout.aborted || error instanceof Error && error.name === 'TimeoutError';
+    throw new Error((timedOut ? t('反馈发送超时', 'Feedback timed out') : failed) + issues);
   }
-  if (!response.ok) throw new Error(failed + ' (HTTP ' + response.status + ')');
+  if (!response.ok) throw new Error(failed + ' (HTTP ' + response.status + ')' + issues);
   return t('意见反馈已发送，谢谢！', 'Feedback sent. Thank you!');
 }
