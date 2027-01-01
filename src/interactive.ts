@@ -1,4 +1,7 @@
-import { allowsKeyless, configLanguage, loadConfig, saveConfig, settingsFromValues, type SavedCustomProfile, type SavedDeepSeekProfile } from './config.js';
+import { categories, feedback, type FeedbackProgress, telemetryDisabled } from './telemetry.js';
+import { clientsFor } from './serve/review.js';
+import { allowed, inGroup, listUpdate, type Project } from './platform/types.js';
+import { platformHost, platformSchema, allowsKeyless, configLanguage, loadConfig, saveConfig, settingsFromValues, type SavedCustomProfile, type SavedDeepSeekProfile } from './config.js';
 import { browse, previewFrame, type Preview } from './report.js';
 import type { Effort, Language } from './types.js';
 import { fetchBalance, isLoopbackEndpoint, safeEndpoint, type BalanceInfo } from './llm/deepseek.js';
@@ -28,7 +31,7 @@ export async function waitNextAction(
 }
 
 type Prompt = (text: string, hidden?: boolean) => Promise<string>;
-type Settings = Omit<ReturnType<typeof loadConfig>, 'lang' | 'checks'> & { lang?: Language; checks?: boolean };
+type Settings = Omit<ReturnType<typeof loadConfig>, 'lang' | 'checks' | 'platforms' | 'serve'> & Partial<Pick<ReturnType<typeof loadConfig>, 'platforms' | 'serve'>> & { lang?: Language; checks?: boolean };
 type Preset = Effort | 'off';
 const isDeepSeek = (config: Pick<Settings, 'provider'>) => !config.provider || config.provider === 'deepseek';
 const activeThinking = (config: Pick<Settings, 'provider' | 'thinking' | 'effort'>): Preset => {
@@ -41,6 +44,7 @@ export function cycleThinking(config: Pick<Settings, 'provider' | 'thinking' | '
 }
 
 type MenuOptions = {
+  onboarding?: boolean;
   repo?: RepoSummary; started?: number;
   preview?: (root: string, arg: string, signal: AbortSignal) => Promise<Preview>;
   last?: { root: string; arg: string; label: string; model: string; depth: string; show: () => Promise<void> };
@@ -50,6 +54,8 @@ type MenuOptions = {
   onReview?: (label: string) => void;
   balance?: BalanceInfo;
   initialBalance?: { request: Promise<BalanceInfo | undefined>; controller: AbortController };
+  feedbackProgress?: FeedbackProgress;
+  loadingProjects?: (lang: Language) => void;
   loadModels?: (cfg: Settings) => Promise<ModelListResult>;
   loadBalance?: (cfg: Settings) => Promise<BalanceInfo | undefined>;
 };
@@ -194,7 +200,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     warn(t(`无新增提交，请选择其他基线或审查最新提交（${title}相对 ${name}）。`,
       `No new commits on ${title} vs ${name}. Pick another base or review the latest commit.`));
   };
-  type Panel = () => { items: string[]; title: string; notes: string[] };
+  type Panel = () => { description?: string[]; items: string[]; title: string; notes: string[] };
   const pick = async (items: string[], title: string, { panel, meta = () => [], main = false, initial = 0, hint = '' }:
     { panel?: Panel; meta?: () => string[]; main?: boolean; initial?: number; hint?: string } = {}) => {
     const page = createPager();
@@ -215,6 +221,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
         const lines = [p.brand(panel ? '◆ ' : '◈ ') + p.bold(fit(view.title))];
         if (compact && status) lines.push(paintStatus(fit(status)));
         if (room >= 2) lines.push('');
+        if (view.description) for (const line of view.description) lines.push(...wrapCols(line, w, true));
         const focus = lines.length + index - start;
         for (let i = start; i < end; i++) lines.push(row(view.items[i], view.notes[i], i === index, w, true));
         if (!compact && status) lines.push(paintStatus(fit(status)));
@@ -229,6 +236,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     const lines = main && repo && rows >= 22 && columns >= 66 ? [...masthead(false), t('◉ 严格只读','◉ Read-only') + '  ' + fit(account(config,balance).accountFull),
       repo.isGit ? fit(repo.name + ' · ' + (repo.branch === '未提交' ? t('未提交', 'unborn') : repo.branch)) : t('未在 Git 仓库（按 r 指定）','No Git repo (press r)')] : [];
     lines.push(fit(title));
+    for (const line of panel?.().description ?? []) lines.push(...wrapCols(line, columns - 1, true));
     if (hint) lines.push(fit(hint));
     if (main && repo && !repo.isGit) notes.splice(0, 5, t('请选择仓库','Select a repository'), '', '', '', '');
     items.forEach((name, i) => {
@@ -237,6 +245,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       if (note && displayWidth(label + note) + 2 >= columns) lines.push(label, '     ' + note);
       else lines.push(label + '  ' + note);
     });
+    if (main) lines.push(t('g 平台设置 · GitLab / GitHub', 'g Platforms · GitLab / GitHub') + t('   f 意见反馈', '   f Feedback') + (options.onboarding ? t('   s 设置', '   s Settings') : ''));
     if (status) lines.splice(lines.length >= rows - 2 ? 1 : lines.length, 0, fit(status));
     const pageSize = Math.max(1, rows - 2);
     const print = (start: number) => {
@@ -248,6 +257,14 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     print(start);
     for (;;) {
       const answer = (await ask(t(`请选择 [${initial + 1}]`, `Select [${initial + 1}]`))).trim();
+      if (main && options.onboarding && answer === 's') {
+        const advanced = await ask(t('设置 · a 高级 · Esc 返回', 'Settings · a Advanced · Esc Back'));
+        if (advanced.trim().toLowerCase() === 'a') return 14;
+        print(start);
+        continue;
+      }
+      if (main && answer === 'f') return 15;
+      if (main && answer === 'g') return 13;
       if (answer === 'n' || answer === 'p') {
         if (answer === 'p') start = Math.max(0, start - pageSize);
         else if (start + pageSize < lines.length) start += pageSize;
@@ -682,6 +699,77 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
     const depth = await pickThinking(() => menu()[6]);
     if (depth !== undefined) saveThinking(depth);
   };
+  const platformMenu = async () => {
+    const selected = await pickPanel(() => ({ title: t('平台设置', 'Platforms'), items: ['GitLab', 'GitHub'], notes: [] }));
+    if (selected === undefined) return;
+    const provider = selected ? 'github' : 'gitlab', prefix = 'KWCR_' + provider.toUpperCase();
+    const cfg = () => (config.platforms ?? platformSchema.parse({}))[provider];
+    const change = (values: Record<string, string | undefined>) => {
+      if (Object.keys(values).some(k => process.env[k]?.trim())) {
+        warn(t('当前设置由环境变量控制', 'This setting is controlled by the environment'));
+        return;
+      }
+      update(values, {});
+      notify(t('✓ 已保存', '✓ Saved'));
+    };
+    try {
+      for (;;) {
+        const choice = await pickPanel(() => ({
+          title: selected ? 'GitHub' : 'GitLab',
+          items: [t('主机与访问令牌', 'Host and token'), t('Webhook 密钥', 'Webhook secret'),
+            t('项目白名单', 'Project allowlist'), t('仅预览', 'Dry run')],
+          notes: [cfg().host, cfg().webhookSecret ? t('已配置', 'Configured') : t('未配置', 'Not set'), '',
+            cfg().dryRun ? t('开启', 'On') : t('关闭 · 写入评论', 'Off · post reviews')],
+        }));
+        if (choice === undefined) return;
+        status = undefined;
+        if (choice === 0) {
+          const value = (await ask(t('主机地址（回车保留）', 'Host URL (Enter to keep)'))).trim();
+          if (value === '\x1b') continue;
+          const host = platformHost.safeParse(value || cfg().host);
+          if (!host.success) { warn(t('主机地址无效', 'Invalid host')); continue; }
+          const token = (await ask(t('访问令牌（输入隐藏）', 'Access token (hidden)'), true)).trim();
+          if (!token || token === '\x1b') continue;
+          const values: Record<string, string | undefined> = { [prefix + '_TOKEN']: token };
+          if (host.data !== cfg().host) {
+            values[prefix + '_HOST'] = host.data;
+            values[prefix + '_WEBHOOK_SECRET'] = undefined;
+            values[prefix + '_DRY_RUN'] = 'true';
+            if (selected) values.KWCR_GITHUB_ALLOWED_REPOS = '[]';
+            else values.KWCR_GITLAB_ALLOWED_PROJECTS = values.KWCR_GITLAB_ALLOWED_GROUPS = '[]';
+          }
+          change(values);
+        } else if (choice === 1) {
+          const secret = (await ask(t('Webhook 密钥（输入隐藏）', 'Webhook secret (hidden)'), true)).trim();
+          if (secret && secret !== '\x1b') change({ [prefix + '_WEBHOOK_SECRET']: secret });
+        } else if (choice === 3) change({ [prefix + '_DRY_RUN']: String(!cfg().dryRun) });
+        else {
+          const platforms = config.platforms;
+          if (!platforms) continue;
+          options.loadingProjects?.(config.lang ?? 'zh');
+          const projects = await clientsFor({ platforms })[provider].listProjects(signal);
+          if (!projects.length) { warn(t('没有可访问项目', 'No accessible projects')); continue; }
+          let index = 0;
+          for (;;) {
+            const enabled = (p: Project) => allowed(config.platforms!, { platform: provider, projectId: p.id, ...p });
+            const choice = await pickPanel(() => ({ title: t('项目白名单', 'Project allowlist'),
+              items: projects.map(p => (enabled(p) ? '[x] ' : '[ ] ') + p.path), notes: [] }), index);
+            if (choice === undefined) break;
+            index = choice;
+            const p = projects[index], lab = config.platforms!.gitlab;
+            if (!selected && inGroup(lab.allowedGroups, p.path, p.groupId)) {
+              warn(t('此项目由群组白名单控制', 'Managed by group allowlist'));
+              continue;
+            }
+            change(listUpdate(config.platforms!, provider, p.path, !enabled(p), p.id));
+          }
+        }
+      }
+    } catch {
+      signal?.throwIfAborted();
+      warn(t('平台操作失败，请检查主机、令牌及权限', 'Check platform host, token and permissions'));
+    }
+  };
   const settings = [selectModel, selectThinking, switchRepo, () => keyPrompt(false), toggleChecks, switchLanguage];
   const resolve = async (choice: number) => {
     const commits = repo?.commits.slice(0, 5) ?? [];
@@ -795,6 +883,9 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       status = undefined;
       const shortcut = 'mtrk'.indexOf(key);
       if (shortcut >= 0) return 5 + shortcut;
+      if (key === 'a' && panel === 'settings') return 14;
+      if (key === 'f') return 15;
+      if (key === 'p') return 13;
       if (key === 'c') return 9;
       if (key === 'v' && canView()) return 11;
       if (key === 's' || key === 'tab' && repo?.isGit) {
@@ -845,15 +936,52 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
       const hint = t('↑↓ 移动   ', '↑↓ Move   ') + (adjustable(cursor) ? t('←→ 切换   ', '←→ Change   ') : '') + t('Enter 确认   Esc 返回', 'Enter Select   Esc Back');
       const lines = height >= 20 ? ['', rule(), ...items.flatMap(item => ['', item]), '', '', rule()] : items;
       const foot = p.muted(len(hint) > w ? (adjustable(cursor) ? '↑↓ ←→ ' : '↑↓ ') + 'Enter Esc' : hint);
-      return finish([title, ...lines, message, foot],nav,1+lines.findIndex(v=>v.includes('▌')));
+      const platformHint = prefs ? p.brand(w < 52 ? t('  p 平台  a 高级', '  p Platforms  a Advanced') : t('  p  平台设置 · GitLab / GitHub', '  p  Platforms · GitLab / GitHub') + t('    a  高级', '    a  Advanced') + t('    f  意见反馈', '    f  Feedback')) : '';
+      if (prefs && height >= 20) lines[0] = platformHint;
+      const notice = message || (height < 20 && w >= 32 ? platformHint : '');
+      return finish([title, ...lines, notice, foot],nav,1+lines.findIndex(v=>v.includes('▌')));
     },
   };
+  const setReporting = (errorReporting: boolean) => update({ KWCR_ERROR_REPORTING: String(errorReporting) },
+    { telemetry: { ...config.telemetry, errorReporting } });
+  const reporting = () => t('错误报告', 'Error reports');
+  if (options.onboarding && config.telemetry?.errorReporting === undefined && !telemetryDisabled()) {
+    const answer = await pickPanel(() => ({
+      title: reporting(),
+      description: [t('允许发送脱敏后的错误类型与堆栈吗？', 'Send sanitized error types and stack frames?'),
+        t('绝不发送源码、密钥或文件路径。', 'No source code, secrets or file paths.')],
+      items: [t('允许', 'Yes'), t('不允许', 'No')], notes: [t('默认', 'Default'), ''],
+    }));
+    if (answer !== undefined && !signal?.aborted) setReporting(answer === 0);
+  }
   if (!config.apiKey.trim() && !allowsKeyless(config)) await keyPrompt(true);
   while (!signal?.aborted) {
     const choice = options.pick ? await options.pick(menu(), t('本次审查','Review'), frame) : await pick(menu(), t('代码审查', 'Code Review'), { main: true, meta });
     pending?.controller.abort();
     if (choice === undefined || signal?.aborted) return;
     status = undefined;
+    if (choice === 15) {
+      try {
+        const sent = await feedback(config, {}, t, signal, ask, () => pickPanel(() => ({
+          title: t('意见反馈 · 分类', 'Feedback · Category'),
+          items: [t('缺陷', 'Bug'), t('功能建议', 'Feature'), t('使用体验', 'User experience'), t('其他', 'Other')], notes: categories,
+        })), options.feedbackProgress);
+        if (sent) notify(sent);
+      } catch (error) { warn(error instanceof Error ? error.message : t('发送失败', 'Delivery failed')); }
+      continue;
+    }
+    if (choice === 14) {
+      while (!signal?.aborted) {
+        const selected = await pickPanel(() => ({
+          title: t('高级', 'Advanced'), items: [reporting()],
+          notes: [telemetryDisabled() ? 'KWCR_NO_TELEMETRY' : config.telemetry?.errorReporting ? t('开启', 'On') : t('关闭', 'Off')],
+        }));
+        if (selected !== 0 || signal?.aborted) break;
+        if (!telemetryDisabled()) setReporting(!config.telemetry?.errorReporting);
+      }
+      continue;
+    }
+    if (choice === 13) { await platformMenu(); continue; }
     if (choice === 11) { await options.last?.show(); continue; }
     if (choice === 12) { const target = plan(); if (target) return run(target); continue; }
     if (choice >= 5) {
@@ -911,7 +1039,22 @@ export async function interactive(
     const repo = await probeRepo(activeRepoDir, inputSignal);
     clearBoot();
     const args = await selectAction(initialConfig, (text, secret) => prompt.ask(wrapCols(displayText(text, ''),Math.max(2,liveCols()-1),true).join('\n'),secret), saveConfig, {
-      ...session, started, repo, initialBalance: { request, controller }, signal: inputSignal, reload: loadConfig, columns: liveCols(), rows: liveRows(), color,
+      ...session, onboarding: terminal, started, repo, initialBalance: { request, controller }, signal: inputSignal, reload: loadConfig, columns: liveCols(), rows: liveRows(), color,
+      feedbackProgress: raw ? async (send, label) => {
+        const pending = new AbortController();
+        const active = AbortSignal.any([inputSignal, pending.signal]);
+        const waiting = pickTerminal([label], {
+          stdin, stdout, signal: active, title: label, screen, interrupt,
+          frame: { render: () => [clipCols(label, liveCols() - 1)], action: key => key === 'cancel' ? 'exit' : 'draw' },
+        }).then(() => pending.abort());
+        try { return await send(active); }
+        catch (error) { if (!active.aborted) throw error; }
+        finally { pending.abort(); await waiting; }
+      } : undefined,
+      loadingProjects: lang => {
+        const { center, finish } = canvas(liveCols(), liveRows(), color);
+        screen.draw(finish([center(lang === 'en' ? 'Loading projects…' : '正在读取项目…')]));
+      },
       loadModels: config => {
         if (raw) {
           const { center, finish } = canvas(liveCols(), liveRows(), color);

@@ -223,6 +223,34 @@ The templates pin `@stilljade/kwcr@1.0.0` and run `--previous auto` from a tempo
 - [GitHub Actions](templates/github-action-kwcr.yml) uses `pull_request`, full history and `git merge-base "$BASE_SHA" "$HEAD_SHA"`. It uploads nonempty SARIF via `github/codeql-action/upload-sarif@v4` on exits 0–2 and enforces the exit code. Never expose secrets to untrusted code under `pull_request_target`.
 - [GitLab CI](templates/gitlab-ci-kwcr.yml) reviews from the merge request diff base and collects `kwcr-report.json` even on failure. Its temporary archive does not persist between jobs.
 
+## GitLab and GitHub reviews
+
+Press **s**, then **p** in the terminal to set the host, token and webhook secret, select projects and toggle preview mode. Settings use the owner-only `~/.kwcr.env` file (0600). Environment values take precedence. Use a dedicated service account and a different webhook secret for each platform.
+
+| Setting | GitLab | GitHub |
+| --- | --- | --- |
+| HTTPS origin | `KWCR_GITLAB_HOST` (default `gitlab.com`) | `KWCR_GITHUB_HOST` (default `github.com`, or Enterprise host) |
+| Access token | `KWCR_GITLAB_TOKEN` | `KWCR_GITHUB_TOKEN` |
+| Shared secret | `KWCR_GITLAB_WEBHOOK_SECRET` | `KWCR_GITHUB_WEBHOOK_SECRET` |
+| Allowlist (JSON arrays) | `KWCR_GITLAB_ALLOWED_PROJECTS`, `KWCR_GITLAB_ALLOWED_GROUPS` | `KWCR_GITHUB_ALLOWED_REPOS` |
+| Preview (default `true`) | `KWCR_GITLAB_DRY_RUN` | `KWCR_GITHUB_DRY_RUN` |
+
+Both allowlists start empty. Listing projects does not enable reviews. A GitLab `group:team` entry includes subgroups. Remove the group entry to revoke inherited access. Each webhook command changes one allowed target. Use the matching HTTPS callback path behind your reverse proxy.
+
+```sh
+kwcr platform projects --provider gitlab --json
+kwcr platform allow team/service --provider gitlab
+kwcr platform review --provider gitlab --project team/service --mr 42 --dry-run
+kwcr platform webhook install --provider gitlab --target team/service --url https://review.example.org/webhook/gitlab
+kwcr platform allow owner/repo --provider github
+kwcr platform webhook install --provider github --target owner/repo --url https://review.example.org/webhook/github
+kwcr serve --dry-run --reconcile
+```
+
+Use `webhook remove` with the same target and URL before `platform disallow`. Preview runs the model and may incur costs. To post reviews, set the platform’s preview setting to `false` and omit `--dry-run`. Restart the daemon after changes. A completed SHA stays deduplicated even after preview. Use `platform review` to request a manual run.
+
+The daemon binds to `127.0.0.1` on port `8787` unless you pass `--host` or `--port`. Keep `GET /health` private. Run one daemon per state directory. Bare mirrors and queue data in `~/.kwcr/serve` contain private repository data. The daemon restores pending jobs on startup. `--reconcile` also scans open requests on allowed projects. Set `KWCR_SERVE` to a JSON object such as `{"concurrency":3,"maxDailyReviews":50,"skipDraft":true,"maxRetries":3,"retryDelayMs":1000,"failureThreshold":5,"cooldownMs":300000}`. The daily quota resets at midnight UTC and defaults to unlimited (`0`).
+
 <a id="agents"></a>
 
 ## Agent integration

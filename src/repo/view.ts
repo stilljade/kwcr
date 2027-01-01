@@ -11,7 +11,7 @@ import { hash, localKeyLines, redactPayload, sensitive } from '../security/guard
 import { git, gitBytes, gitDiff, gitLimit, gitOrderArgs, inventoryLimit, type GitOptions } from './git.js';
 import { classify, hot, isGeneratedPath, parsePatch, workingPatch } from './diff.js';
 
-type Mode = { mode: 'range'; base: string; head: string } | { mode: 'commit'; commit: string; parent?: number }
+type Mode = { mode: 'range'; base: string; head: string; bare?: boolean } | { mode: 'commit'; commit: string; parent?: number }
   | { mode: 'staged' } | { mode: 'working' };
 type Entry = { mode: string; oid: string; size?: number };
 type PatchTarget = { file: FileDiff; from: string; contentChanged: boolean };
@@ -102,7 +102,8 @@ export function withinRoot(root: string, target: string, platform = process.plat
 const samePath = (a: string, b: string): boolean => isWin ? windowsPath(a) === windowsPath(b) : a === b;
 
 export async function createSource(directory: string, input: Mode, signal?: AbortSignal): Promise<SourceView> {
-  const root = realpathSync.native((await git(directory, ['rev-parse', '--show-toplevel'], signal)).replace(/\r?\n$/, ''));
+  const root = realpathSync.native(input.mode === 'range' && input.bare ? directory
+    : (await git(directory, ['rev-parse', '--show-toplevel'], signal)).replace(/\r?\n$/, ''));
   const run = (args: string[], active = signal, allowEmpty = false, options?: GitOptions) =>
     git(root, args, active, allowEmpty, options);
   const runInventory = (args: string[], active = signal, allowEmpty = false) =>

@@ -1532,7 +1532,7 @@ function terminalFixture(t: TestContext) {
   return (preload: string, args: string[], input?: string) =>
     spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), bin, ...args], {
       cwd: repo.root, encoding: 'utf8', input, timeout: 10_000,
-      env: { ...fixtureEnvironment(repo.root), TERM: 'xterm', NO_COLOR: '', DEEPSEEK_API_KEY: 'fixture-value' },
+      env: { ...fixtureEnvironment(repo.root), KWCR_NO_TELEMETRY: '1', TERM: 'xterm', NO_COLOR: '', DEEPSEEK_API_KEY: 'fixture-value' },
     });
 }
 

@@ -223,6 +223,34 @@ pnpm exec tsx src/cli.ts eval --suite rereview --dry-run
 - [GitHub Actions](templates/github-action-kwcr.yml) 使用 `pull_request`、完整历史与 `git merge-base "$BASE_SHA" "$HEAD_SHA"`。退出码 0–2 时通过 `github/codeql-action/upload-sarif@v4` 上传非空 SARIF，最后按原退出码判定。切勿在 `pull_request_target` 下带密钥运行不可信代码。
 - [GitLab CI](templates/gitlab-ci-kwcr.yml) 从合并请求差异基点开始审查，失败时仍收集 `kwcr-report.json`。临时归档不跨任务保留。
 
+## GitLab 与 GitHub 自动审查
+
+在终端菜单按 **s** 再按 **p**，设置主机、令牌和 Webhook 密钥，勾选项目并切换仅预览模式。配置写入仅本人可读写的 `~/.kwcr.env`（0600），环境变量优先。建议用专门的服务账号，并给两个平台分别设置独立的 Webhook 密钥。
+
+| 设置 | GitLab | GitHub |
+| --- | --- | --- |
+| HTTPS 主机 | `KWCR_GITLAB_HOST`（默认 `gitlab.com`） | `KWCR_GITHUB_HOST`（默认 `github.com`，支持 Enterprise） |
+| 访问令牌 | `KWCR_GITLAB_TOKEN` | `KWCR_GITHUB_TOKEN` |
+| 共享密钥 | `KWCR_GITLAB_WEBHOOK_SECRET` | `KWCR_GITHUB_WEBHOOK_SECRET` |
+| 白名单（JSON 数组） | `KWCR_GITLAB_ALLOWED_PROJECTS`、`KWCR_GITLAB_ALLOWED_GROUPS` | `KWCR_GITHUB_ALLOWED_REPOS` |
+| 仅预览（默认 `true`） | `KWCR_GITLAB_DRY_RUN` | `KWCR_GITHUB_DRY_RUN` |
+
+两个平台的白名单初始均为空。列出项目不会开启审查。GitLab 使用 `group:team` 授权整个群组及子群组，撤销继承的权限需移除群组授权。每次 Webhook 操作只调整一个已获准的目标。通过反向代理提供对应平台的 HTTPS 回调地址。
+
+```sh
+kwcr platform projects --provider gitlab --json
+kwcr platform allow team/service --provider gitlab
+kwcr platform review --provider gitlab --project team/service --mr 42 --dry-run
+kwcr platform webhook install --provider gitlab --target team/service --url https://review.example.org/webhook/gitlab
+kwcr platform allow owner/repo --provider github
+kwcr platform webhook install --provider github --target owner/repo --url https://review.example.org/webhook/github
+kwcr serve --dry-run --reconcile
+```
+
+撤销时先用相同的目标和地址执行 `webhook remove`，再执行 `platform disallow`。仅预览仍会调用模型，可能产生费用。回写评论需将平台的仅预览设为 `false`，并去掉 `--dry-run`。更改配置后重启服务。已完成预览的 SHA 仍会去重，可用 `platform review` 手动复审。
+
+服务默认监听 `127.0.0.1` 的 `8787` 端口，使用 `--host` 和 `--port` 显式调整。请限制 `GET /health` 的访问。每个状态目录只运行一个守护进程，保护好 `~/.kwcr/serve` 下的裸仓镜像和队列数据。启动自动恢复待办任务，`--reconcile` 额外扫描白名单项目的开放请求。可将 `KWCR_SERVE` 设为 JSON 对象，例如 `{"concurrency":3,"maxDailyReviews":50,"skipDraft":true,"maxRetries":3,"retryDelayMs":1000,"failureThreshold":5,"cooldownMs":300000}`。每日额度按 UTC 零点重置，默认 `0` 表示不限量。
+
 <a id="agents"></a>
 
 ## 接入 Agent

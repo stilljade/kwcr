@@ -42,7 +42,7 @@ for (const mode of ['success', '503', 'quit', 'interrupt']) {
     const env = process.env;
     const home = env.HOME;
     env.HOME = process.cwd();
-    process.env = { PATH: env.PATH, HOME: process.cwd(), DEEPSEEK_API_KEY: 'fixture-key', TERM: 'xterm' };
+    process.env = { PATH: env.PATH, KWCR_NO_TELEMETRY: '1', HOME: process.cwd(), DEEPSEEK_API_KEY: 'fixture-key', TERM: 'xterm' };
     t.after(() => {
       process.env = env;
       if (home === undefined) delete env.HOME;

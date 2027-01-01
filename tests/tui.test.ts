@@ -308,7 +308,7 @@ test('interactive() pairs 1049h/1049l on cold boot, onboarding prompt, review se
       encoding: 'utf8',
       input,
       timeout: 10_000,
-      env: { ...fixtureEnvironment(home), HOME: home, USERPROFILE: home, TERM: 'xterm-256color', ...env },
+      env: { ...fixtureEnvironment(home), KWCR_NO_TELEMETRY: '1', HOME: home, USERPROFILE: home, TERM: 'xterm-256color', ...env },
     });
 
   const slowBoot = runCli(`

@@ -6,6 +6,7 @@ import { findPreviousReport, resolveReportRoot, saveReviewReport, validateReport
 import { canResume } from './checkpoint.js';
 import { checkpointModel, configuredModel, configLanguage, loadConfig } from './config.js';
 import { applySuppression, prepareReviewInputs, resolveReReview } from './policy.js';
+import { platformCommand, platformHelp } from './platform/cli.js';
 import { git } from './repo/git.js';
 import { runStaticChecks } from './repo/oracle.js';
 import { createSource } from './repo/view.js';
@@ -13,10 +14,13 @@ import { review } from './review/loop.js';
 import { interactive, waitNextAction } from './interactive.js';
 import { displayReport, inspectReport, summarizeDiff, formatReport, formatSavedPath, formatStatus, SCHEMA_VERSION } from './report.js';
 import { formatSarif } from './sarif.js';
-import { configSecrets, hash, redactPayload } from './security/guard.js';
+import { configSecrets, envSecrets, hash, redactPayload } from './security/guard.js';
 import { createProgress, createTrace } from './trace.js';
 import type { Language, ReviewResult } from './types.js';
+import { createPrompt } from './terminal.js';
+import { feedback, reportCliError } from './telemetry.js';
 import { appVersion, wrapCols, formatThinking, displayText, formatErrorHint, palette, useColor } from './ui.js';
+const feedbackHelp = 'kwcr feedback [--category bug|feature|ux|other] [--message TEXT] [--contact TEXT] [--json]';
 const common = { help: { type: 'boolean', short: 'h' }, lang: { type: 'string' } } as const;
 const usage = (lang: Language) => lang === 'en' ? 'Usage: ' : '用法：';
 const checkHelp = (lang: Language) => [
@@ -123,9 +127,23 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     const { values } = parseArgs({ args: input, options: common });
     validateLang(values.lang);
     const lang = outputLanguage(input);
-    console.log(forTerminal(checkHelp(lang) + '\n' + evalHelp(lang)));
+    console.log(forTerminal(checkHelp(lang) + '\n' + evalHelp(lang) + '\n' + platformHelp + '\n' + feedbackHelp));
     return 0;
   }
+  if (command === 'feedback') {
+    const { values } = parseArgs({ args, options: { ...common, category: { type: 'string' },
+      message: { type: 'string' }, contact: { type: 'string' }, json: { type: 'boolean' } } });
+    validateLang(values.lang);
+    if (values.help) { console.log(forTerminal(feedbackHelp)); return 0; }
+    const prompt = process.stdin.isTTY && process.stdout.isTTY && values.message === undefined
+      ? createPrompt({ stdin: process.stdin, stdout: values.json ? process.stderr : process.stdout, terminal: true, signal, interrupt: stop }) : undefined;
+    try {
+      const message = await feedback(loadConfig(), values, t, signal, prompt?.ask);
+      if (message) console.log(values.json ? JSON.stringify({ ok: true, message }) : message);
+      return 0;
+    } finally { prompt?.close(); }
+  }
+  if (command === 'platform' || command === 'serve') return platformCommand(command, args, signal);
   if (command === 'eval') {
     const { values } = parseArgs({ args, options: {
       ...common, 'dry-run': { type: 'boolean' }, suite: { type: 'string' }, cases: { type: 'string' }, runs: { type: 'string' },
@@ -299,13 +317,6 @@ function outputLanguage(args: string[], fallback: Language = 'zh'): Language {
   return value === 'en' || value === 'zh' ? value : configLanguage() ?? fallback;
 }
 
-function envSecrets() {
-  return [
-    process.env.KWCR_API_KEY ?? '', process.env.KWCR_CUSTOM_API_KEY ?? '', process.env.DEEPSEEK_API_KEY ?? '',
-    process.env.OPENAI_API_KEY ?? '', process.env.ANTHROPIC_API_KEY ?? '',
-  ];
-}
-
 function outputSecrets(config?: ReturnType<typeof loadConfig>) {
   const keys = envSecrets().map(key => key.trim());
   try { keys.push(...configSecrets(config ?? loadConfig())); }
@@ -321,7 +332,7 @@ function printError(error: unknown, aborted: boolean, args: string[]): number {
   const message = error instanceof Error && error.name !== 'TypeError' ? error.message
     : lang === 'en' ? 'Invalid configuration or arguments. See --help.' : '配置或参数无效，请查看 --help。';
   const payload = { schemaVersion: SCHEMA_VERSION, status, exitCode, message };
-  const clean = redactPayload(payload, outputSecrets(), true);
+  const clean = redactPayload(payload, outputSecrets(), true, args[0] === 'serve' || args[0] === 'platform');
   if (args[0] === 'eval' || args.includes('--json')) console.error(JSON.stringify(clean));
   else {
     console.error(forTerminal([formatStatus(status, exitCode, lang), clean.message, formatErrorHint(clean.message, lang)].filter(Boolean).join('\n'), process.stderr));
@@ -334,7 +345,7 @@ const stop = () => (currentReview ?? controller).abort();
 const terminate = () => controller.abort();
 const input = process.argv.slice(2);
 const interactiveSession = !input.length && process.stdin.isTTY && process.stdout.isTTY;
-if (interactiveSession || input[0] === 'check' || input[0] === 'eval') {
+if (interactiveSession || ['check', 'eval', 'serve', 'platform'].includes(input[0])) {
   process.on('SIGINT', stop);
   process.on('SIGTERM', terminate);
 }
@@ -342,6 +353,9 @@ try {
   process.exitCode = interactiveSession ? await session() : await main(input, controller.signal);
 } catch (error) {
   process.exitCode = interactiveSession && controller.signal.aborted ? 0 : printError(error, controller.signal.aborted, input);
+  if (process.exitCode === 3 && input[0] !== 'feedback') {
+    try { reportCliError(error, { command: interactiveSession ? 'interactive' : input[0], detached: true }, loadConfig()); } catch {}
+  }
 } finally {
   process.off('SIGINT', stop);
   process.off('SIGTERM', terminate);

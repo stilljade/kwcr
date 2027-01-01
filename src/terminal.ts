@@ -5,7 +5,7 @@ import { stripVTControlCharacters } from 'node:util';
 import type { Language } from './types.js';
 import { displayWidth, canvas, createPager } from './ui.js';
 
-type KeyAction = 'quit' | 'home' | 'end' | 'pageUp' | 'pageDown' | 'space' | 'tab' | 's' | 'b' | 'l' | 'v' | 'up' | 'down' | 'left' | 'right' | 'enter' | 'cancel' | 'm' | 't' | 'r' | 'k' | 'c'
+type KeyAction = 'f' | 'a' | 'p' | 'quit' | 'home' | 'end' | 'pageUp' | 'pageDown' | 'space' | 'tab' | 's' | 'b' | 'l' | 'v' | 'up' | 'down' | 'left' | 'right' | 'enter' | 'cancel' | 'm' | 't' | 'r' | 'k' | 'c'
   | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | '10' | '11' | null;
 export function decodeKey(input: Buffer | string): KeyAction {
   const key = input.toString();
@@ -22,8 +22,8 @@ export function decodeKey(input: Buffer | string): KeyAction {
   if (key === '\x1b[6~') return 'pageDown';
   if (['\x1b[H', '\x1bOH', '\x1b[1~', '\x1b[7~'].includes(key)) return 'home';
   if (['\x1b[F', '\x1bOF', '\x1b[4~', '\x1b[8~'].includes(key)) return 'end';
-  if (/^[LSMTRBCV]$/.test(key)) return key.toLowerCase() as KeyAction;
-  return /^[1-9mtrksblvc]$/.test(key) ? key as KeyAction : null;
+  if (/^[FALSMTRBCVP]$/.test(key)) return key.toLowerCase() as KeyAction;
+  return /^[1-9famtrksblvcp]$/.test(key) ? key as KeyAction : null;
 }
 const shortcuts = { m: '6', t: '7', r: '8', k: '9', c: '10', l: '11' } as const;
 export function menuKey(key: KeyAction, main: boolean): KeyAction {
