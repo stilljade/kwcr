@@ -48,6 +48,7 @@ export function createProgress(options: {
   const t = (zh: string, en: string) => lang === 'en' ? en : zh;
   const messages = {
     git: t('正在读取 Git 变更与文件清单', 'Reading Git diff and changed files'), policy: t('正在加载审查策略与上下文', 'Loading review policy and context'),
+    oracle: t('正在运行本地静态检查', 'Running local static checks'),
     history: t('正在比对历史审查记录', 'Checking previous review history'), analyze: t('正在扫描变更与规划审查', 'Scanning changes and planning review'),
     fingerprint: t('正在识别仓库环境', 'Inspecting the repository'), tool: t('正在交叉核验代码上下文', 'Checking code context'),
     verifier: t('正在独立核验问题证据', 'Verifying finding evidence'), final: t('正在整理审查结论', 'Preparing the review report'),
@@ -136,7 +137,7 @@ export function createProgress(options: {
   if (active) { stream.write((live ? '\x1b[?1049h' : '') + '\x1b[?25l'); draw(); }
   const timer = active ? setInterval(draw, intervalMs).unref() : undefined;
   return {
-    phase(step: 'git' | 'policy' | 'history' | 'analyze') { draw(messages[step]); },
+    phase(step: 'git' | 'policy' | 'oracle' | 'history' | 'analyze') { draw(messages[step]); },
     update({ stage, detail }: ReviewEvent) {
       if (!active || stage === 'route') return;
       const data = detail as { files?: unknown; shards?: unknown; shard?: unknown; completed?: unknown; total?: unknown; verifiedFindings?: unknown } | null;

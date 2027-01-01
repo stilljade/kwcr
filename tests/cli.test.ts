@@ -205,7 +205,7 @@ const withoutLanguageHint = (text: string) => text.replace(/(?:^| +)l (?:中文|
 const cjk = /[\u4e00-\u9fff]/;
 const mainHint = /q +Quit/;
 const reviewLabels = ['Review current branch', 'Review working tree', 'Review staged changes', 'Review latest commit'];
-const englishMenu = [...reviewLabels, 'Other branch or commit', 'Switch model', 'Thinking effort', 'Change repository', 'Configure API key', 'Language'];
+const englishMenu = [...reviewLabels, 'Other branch or commit', 'Switch model', 'Thinking effort', 'Change repository', 'Configure API key', 'Static checks (--checks)', 'Language'];
 
 test('English headers fit all three layouts and keep status, balance and key state localized', async t => {
   enableTestColor(t);
@@ -394,7 +394,7 @@ test('raw language arrows and Enter redraw the entire 80×24 frame immediately a
   const reopened = await raw('m', '\x1b', 't', '\x1b', '5', '2', '\x1b', 'q');
   assert.doesNotMatch(withoutLanguageHint(reopened.join('\n')), cjk);
   assert.match(reopened[0].split('\n').at(-1)!, mainHint);
-  for (const index of [1, 3, 5, 6]) assert.match(reopened[index].split('\n').at(-1)!, /↑↓ +Move.*Enter +Select +Esc +Back/);
+  for (const index of [1, 3, 5, 6]) assert.match(reopened[index].split('\n').at(-1)!, /↑↓ +Move.*Enter +Edit\/Select +Esc +Back/);
 });
 
 test('language change warns in the effective language when KWCR_LANG overrides the saved choice', async t => {
@@ -490,7 +490,7 @@ const clearCustom = {
 };
 
 test('numbered model menu configures a local endpoint, requires remote credentials, and switches language', async () => {
-  const local = await runMenu(['6', '3', 'http://localhost/v1', '', 'local-model', '10', '2']);
+  const local = await runMenu(['6', '3', 'http://localhost/v1', '', 'local-model', '11', '2']);
   assert.deepEqual(local.action, ['check', '--working']);
   assert.deepEqual(local.saved, [
     { ...clearCustom, KWCR_PROVIDER: 'openai', KWCR_BASE_URL: 'http://localhost/v1', KWCR_MODEL: 'local-model', KWCR_API_KEY: undefined },
@@ -499,7 +499,8 @@ test('numbered model menu configures a local endpoint, requires remote credentia
   assert(local.prompts.find(item => item.text.startsWith('API Key'))?.hidden);
   assert.match(local.output, /自定义接入（OpenAI-compatible） +OpenAI \/ Ollama \/ OpenRouter/);
   assert.match(local.output, /本地免密钥/);
-  assert.match(local.output, /10\) 界面与输出语言 \/ Language +中文/);
+  assert.match(local.output, /10\) 静态检查（--checks） +关闭/);
+  assert.match(local.output, /11\) 界面与输出语言 \/ Language +中文/);
   assert.match(local.output, /Language +English/);
   assert.equal(local.label, 'Review working tree');
   const rejected = await runMenu(['6', '3', '', '', '\x1b', 'q']);
@@ -1130,7 +1131,7 @@ test('main menu arrows affect only their row and base selection emits the select
   assert.deepEqual(await run(right + down + left + right + '\r'), ['check', '--staged']);
   assert.equal(writes.filter(text => text.includes('Kuai Wan Code Review')).length, 5);
   assert.match(stripVTControlCharacters(writes.join('')), /develop +→ +main[\s\S]+工作区[\s\S]+暂存区/);
-  assert.deepEqual(await run('s\x1b[A\x1b[A' + left + right + '\x1bq'), undefined);
+  assert.deepEqual(await run('s\x1b[A\x1b[A\x1b[A' + left + right + '\x1bq'), undefined);
   assert.deepEqual(saved, []);
   assert.deepEqual(await run('b\r'), ['check', '--range=bbb..HEAD']);
   assert.match(stripVTControlCharacters(writes.join('')), /release\/stable +→ +main[\s\S]*2 次提交/);

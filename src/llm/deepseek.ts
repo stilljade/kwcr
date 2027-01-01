@@ -23,23 +23,31 @@ export type ClientConfig = ModelOverride & {
 };
 const count = z.int().nonnegative();
 const finish = z.enum(['stop', 'tool_calls', 'length', 'content_filter', 'insufficient_system_resource', 'aborted']);
+const toolCall = z.object({
+  id: z.string().min(1), type: z.literal('function'),
+  function: z.object({ name: z.string().min(1), arguments: z.string() }),
+});
+const assistant = z.object({
+  role: z.literal('assistant').optional(), content: z.string().nullish(), reasoning_content: z.string().nullish(),
+});
+const usageSchema = z.object({
+  prompt_tokens: count, prompt_cache_hit_tokens: count.optional(), completion_tokens: count,
+  completion_tokens_details: z.object({ reasoning_tokens: count.optional() }).nullish(),
+});
 const responseSchema = z.object({
   choices: z.array(z.object({
-    finish_reason: finish,
-    message: z.object({
-      role: z.literal('assistant').optional(),
-      content: z.string().nullish(),
-      reasoning_content: z.string().nullish(),
-      tool_calls: z.array(z.object({
-        id: z.string().min(1), type: z.literal('function'),
-        function: z.object({ name: z.string().min(1), arguments: z.string() }),
-      })).nullish(),
+    finish_reason: finish, message: assistant.extend({ tool_calls: z.array(toolCall).nullish() }),
+  })).min(1),
+  usage: usageSchema.extend({ prompt_cache_miss_tokens: count.optional() }).nullish(),
+});
+const openaiResponseSchema = z.object({
+  choices: z.array(z.object({
+    finish_reason: z.enum(['stop', 'tool_calls', 'length', 'content_filter', 'function_call']).nullish(),
+    message: assistant.extend({
+      reasoning: z.string().nullish(), tool_calls: z.array(toolCall.partial({ type: true })).nullish(),
     }),
   })).min(1),
-  usage: z.object({
-    prompt_tokens: count, prompt_cache_hit_tokens: count.optional(), prompt_cache_miss_tokens: count.optional(),
-    completion_tokens: count, completion_tokens_details: z.object({ reasoning_tokens: count.optional() }).nullish(),
-  }).nullish(),
+  usage: usageSchema.extend({ prompt_tokens_details: z.object({ cached_tokens: count.optional() }).nullish() }).nullish(),
 });
 
 export function emptyUsage(): Usage {
@@ -65,14 +73,41 @@ export function applyBilling(usage: Usage, prices: Prices | undefined, model: st
   } else usage[cny ? 'estimatedCostCny' : 'estimatedCostUsd'] = cost;
 }
 
-function wire(message: CanonicalMessage) {
-  return {
-    role: message.role, content: message.content,
-    reasoning_content: message.reasoningContent,
-    tool_call_id: message.toolCallId,
-    tool_calls: message.toolCalls?.map(({ id, name, arguments: args }) =>
-      ({ id, type: 'function', function: { name, arguments: args } })),
-  };
+function wire(message: CanonicalMessage, openai: boolean) {
+  const { role, content, reasoningContent: reasoning_content, toolCallId: tool_call_id } = message;
+  if (openai && role === 'tool') return { role, tool_call_id, content: content ?? '' };
+  if (openai && role !== 'assistant') return { role, content: content ?? '' };
+  const tool_calls = message.toolCalls?.map(({ id, name, arguments: args }) => ({ id, type: 'function', function: { name, arguments: args } }));
+  return openai ? { role, content: content ?? null, tool_calls: tool_calls?.length ? tool_calls : undefined, reasoning_content }
+    : { role, content, reasoning_content, tool_call_id, tool_calls };
+}
+
+type ChatResponse = z.infer<typeof responseSchema> | z.infer<typeof openaiResponseSchema>;
+function parseToolCalls(calls: ChatResponse['choices'][number]['message']['tool_calls']) {
+  return calls?.map(({ id, function: fn }) => ({ id, name: fn.name, arguments: fn.arguments }));
+}
+
+function populateUsage(reported: ChatResponse['usage'], attempt: number, openai: boolean): Usage {
+  const usage = emptyUsage();
+  usage.requests = attempt;
+  usage.unknownBilling = !reported;
+  if (!reported) return usage;
+  usage.promptTokens = reported.prompt_tokens;
+  usage.completionTokens = reported.completion_tokens;
+  usage.reasoningTokens = reported.completion_tokens_details?.reasoning_tokens ?? 0;
+  if (openai) {
+    const details = 'prompt_tokens_details' in reported ? reported.prompt_tokens_details : undefined;
+    const cached = details?.cached_tokens ?? reported.prompt_cache_hit_tokens ?? 0;
+    usage.unknownBilling = cached > usage.promptTokens;
+    usage.cacheHitTokens = Math.min(usage.promptTokens, cached);
+    usage.cacheMissTokens = usage.promptTokens - usage.cacheHitTokens;
+  } else {
+    const misses = 'prompt_cache_miss_tokens' in reported ? reported.prompt_cache_miss_tokens : undefined;
+    usage.cacheHitTokens = reported.prompt_cache_hit_tokens ?? 0;
+    usage.cacheMissTokens = misses ?? 0;
+    usage.unknownBilling = reported.prompt_cache_hit_tokens === undefined || misses === undefined;
+  }
+  return usage;
 }
 
 export function cleanOutbound<T>(value: T): T {
@@ -340,53 +375,63 @@ export async function fetchBalance(
   }
 }
 
-export function deepseek(config: ClientConfig): ModelClient {
-  const limiter = createRateLimiter();
-  const fetchImpl = config.fetchImpl ?? fetch;
-  const model = config.model ?? 'deepseek-flash';
-  const timeoutMs = config.timeoutMs;
-  const maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
-  if (!config.apiKey.trim() || !model.trim()) throw new Error('Missing API key or model');
-  const endpoint = safeEndpoint(config.baseUrl);
-  const prices = config.prices ?? (endpoint.origin === 'https://api.deepseek.com' ? defaultPrices : undefined);
+function chatEndpoint(baseUrl?: string, defaultUrl?: string) {
+  const endpoint = safeEndpoint(baseUrl, defaultUrl);
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/, '').replace(/\/+$/, '') + '/chat/completions';
+  return endpoint;
+}
+
+export function deepseek(config: ClientConfig): ModelClient {
+  return chatClient(config, 'deepseek', 'deepseek-flash');
+}
+
+export function chatClient(config: ClientConfig, provider: 'deepseek' | 'openai', defaultModel: string, defaultUrl?: string): ModelClient {
+  const openai = provider === 'openai', limiter = createRateLimiter();
+  const fetchImpl = config.fetchImpl ?? fetch, model = config.model ?? defaultModel;
+  const timeoutMs = config.timeoutMs, maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
+  if (!openai && (!config.apiKey.trim() || !model.trim())) throw new Error('Missing API key or model');
+  const endpoint = chatEndpoint(config.baseUrl, defaultUrl);
+  const openaiKey = openai ? config.apiKey.trim() : undefined;
+  if (openai && ((!openaiKey && !isLoopbackEndpoint(endpoint)) || !model.trim())) throw new Error('Missing API key or model');
+  const firstParty = endpoint.origin === 'https://api.openai.com';
+  const prices = openai ? undefined : config.prices ?? (endpoint.origin === 'https://api.deepseek.com' ? defaultPrices : undefined);
+  const schema = openai ? openaiResponseSchema : responseSchema;
   return {
-    async complete(messages, tools, signal, maxOutputTokens, maxAttempts = 5, onAttempts, override) {
+    async complete(messages, tools, signal, maxOutputTokens, maxAttempts = openai ? 3 : 5, onAttempts, override) {
       const activeModel = override?.model?.trim() || model;
-      const depth = override?.effort ?? config.effort ?? 'high';
+      const depth = override?.effort ?? config.effort;
       const useThinking = override?.thinking ?? config.thinking ?? true;
-      const body = {
-        model: activeModel, messages: messages.map(wire), tools, stream: true, stream_options: { include_usage: true }, max_tokens: maxOutputTokens,
+      const common = { model: activeModel, messages: messages.map(message => wire(message, openai)) };
+      const body = openai ? {
+        ...common, ...(tools.length ? { tools } : {}), stream: false,
+        [firstParty ? 'max_completion_tokens' : 'max_tokens']: maxOutputTokens,
+        reasoning_effort: useThinking && depth && firstParty ? (depth === 'max' ? 'high' : depth) : undefined,
+        temperature: !useThinking && !/^(?:gpt-[5-9](?:$|[.-])|(?:o1|o3|o4)(?:$|-))/i.test(activeModel) ? 0 : undefined,
+      } : {
+        ...common, tools, stream: true, stream_options: { include_usage: true }, max_tokens: maxOutputTokens,
         thinking: { type: useThinking ? 'enabled' : 'disabled' },
-        reasoning_effort: useThinking ? (depth === 'medium' ? 'high' : depth) : undefined,
+        reasoning_effort: useThinking ? (depth === 'medium' ? 'high' : depth ?? 'high') : undefined,
         temperature: useThinking ? undefined : 0,
       };
+      const apiKey = openaiKey ?? config.apiKey;
       const { rawBody, attempt } = await postWithRetry({
-        limiter, endpoint, body, apiKey: config.apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, onAttempts,
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` }, idleTimeoutMs: config.idleTimeoutMs ?? 180_000,
+        limiter, endpoint, body, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, onAttempts,
+        headers: { 'content-type': 'application/json', ...(!openai || apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
+        idleTimeoutMs: openai ? undefined : config.idleTimeoutMs ?? 180_000,
       });
-      const parsed = responseSchema.safeParse(rawBody);
+      const parsed = schema.safeParse(rawBody);
       if (!parsed.success) throw new ModelError('Invalid model response schema', attempt);
-      const { choices: [{ finish_reason: stopReason, message }], usage: reported } = parsed.data;
-      if (useThinking && tools.length && message.reasoning_content == null && ['tool_calls', 'stop'].includes(stopReason)) {
+      const { choices: [{ finish_reason, message }], usage: reported } = parsed.data;
+      const stopReason = finish_reason === 'function_call' ? 'tool_calls' : finish_reason ?? (message.tool_calls?.length ? 'tool_calls' : 'stop');
+      if (!openai && useThinking && tools.length && message.reasoning_content == null && ['tool_calls', 'stop'].includes(stopReason)) {
         throw new ModelError('Missing assistant reasoning content', attempt);
       }
-      const usage = emptyUsage();
-      usage.requests = attempt;
-      usage.unknownBilling = !reported;
-      if (reported) {
-        usage.promptTokens = reported.prompt_tokens;
-        usage.cacheHitTokens = reported.prompt_cache_hit_tokens ?? 0;
-        usage.cacheMissTokens = reported.prompt_cache_miss_tokens ?? 0;
-        usage.completionTokens = reported.completion_tokens;
-        usage.reasoningTokens = reported.completion_tokens_details?.reasoning_tokens ?? 0;
-        usage.unknownBilling = reported.prompt_cache_hit_tokens === undefined || reported.prompt_cache_miss_tokens === undefined;
-      }
-      applyBilling(usage, prices, activeModel, 'CNY');
+      const usage = populateUsage(reported, attempt, openai);
+      applyBilling(usage, openai ? config.prices : prices, activeModel, openai ? 'USD' : 'CNY');
       return { stopReason, usage, message: {
-        role: 'assistant', content: message.content ?? null, reasoningContent: message.reasoning_content ?? undefined,
-        toolCalls: message.tool_calls?.map(call =>
-          ({ id: call.id, name: call.function.name, arguments: call.function.arguments })),
+        role: 'assistant', content: message.content ?? null,
+        reasoningContent: message.reasoning_content ?? ('reasoning' in message ? message.reasoning : undefined) ?? undefined,
+        toolCalls: parseToolCalls(message.tool_calls),
       } };
     },
   };

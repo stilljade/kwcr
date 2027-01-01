@@ -251,7 +251,7 @@ test('alternate screen atomic redraw leaves zero reflow ghosts across 94x30 -> 6
           assert((model40.match(/Recommended/g)?.length ?? 0) <= 1, model40);
           assert.equal(model40.match(/◆/g)?.length, 1, model40);
           assert.equal(model40.match(/▌/g)?.length, 1, model40);
-          assert.match(model40, /↑↓ Move  Enter Select  Esc Back/);
+          assert.match(model40, /↑↓ Move  Enter Edit\/Select  Esc Back/);
           stdin.write('qQ');
           stdin.write('\x1b[B');
           assert.match(vt.snapshot(), /▌ +Fast tier/);
@@ -416,11 +416,11 @@ test('focus-aware hints cover 60x15 Move, 40x12 Exit/Back, non-Git repo guidance
               assert.match(render().join('\n'), /手动输入范围/);
             }
             frame.action!('s',0);
-            for (let row=5;row<10;row++) {
+            for (let row=5;row<11;row++) {
               const settings = render(), hint = settings.at(-1)!;
               assert.match(hint,/↑↓.*Enter.*Esc/);
               assert.doesNotMatch(hint,/…/);
-              if ([5,6,9].includes(row)) assert.match(hint,/←→/);
+              if ([5,6,9,10].includes(row)) assert.match(hint,/←→/);
               frame.action!('down',0);
             }
             frame.action!('down',0); frame.action!('right',0);
@@ -439,7 +439,7 @@ test('focus-aware hints cover 60x15 Move, 40x12 Exit/Back, non-Git repo guidance
           assert(sub.length < rows);
           const subHint = sub.at(-1)!;
           assert.doesNotMatch(subHint, /…/);
-          assert.match(subHint, /↑↓ 移动  Enter 确认  Esc 返回/);
+          assert.match(subHint, /↑↓ 移动  Enter 修改\/选择  Esc 返回/);
           const narrow = frame.render(0, false, undefined, { columns: 24, rows: 24 }).map(stripVTControlCharacters);
           assert.match(narrow.at(-1)!, /↑↓ Enter Esc/);
           return undefined;
@@ -566,6 +566,9 @@ for (const lang of ['zh', 'en'] as const) {
     : ['主模型（standard）', '轻审模型（fast · 筛查/低风险）', '深审模型（deep · 高风险/P0）'];
   const reset = en ? 'Reset to single model (clear tiers)' : '恢复单模型模式（清空分档）';
   const enable = en ? 'Enable recommended tiers (low / high / max)' : '一键启用推荐分档（low / high / max）';
+  const testLabel = en ? 'Test connection' : '测试连接';
+  const switchLabel = en ? 'Switch provider…' : '切换服务商…';
+  const endpointLabel = en ? 'Endpoint & API key' : '端点与密钥';
   const native = en ? 'DeepSeek official' : 'DeepSeek 官方';
   const saved = en ? 'Saved · ' : '已保存 · ';
   const suffix = en ? ' · 3 tiers' : ' · 3档';
@@ -592,7 +595,7 @@ for (const lang of ['zh', 'en'] as const) {
         const text = render(161, 58);
         const n = writes.length;
         if (title === native) {
-          assert.deepEqual(items, [...tierLabels, [0, 6, 8].includes(n) ? enable : reset]);
+          assert.deepEqual(items, [...tierLabels, [0, 6, 8].includes(n) ? enable : reset, testLabel, switchLabel]);
           assert(text.includes(flash + ' · high'), text);
           if (n === 0) assert(text.includes(en ? 'Off · uses primary' : '未启用（跟随主模型）'));
           if (n === 1 && steps[0] === undefined) {
@@ -654,12 +657,12 @@ for (const lang of ['zh', 'en'] as const) {
           if (items[0] === tierLabels[0]) {
             if (title === native) {
               assert.equal(writes, 1);
-              assert.deepEqual(items, [...tierLabels, reset]);
+              assert.deepEqual(items, [...tierLabels, reset, testLabel, switchLabel]);
               assert.match(text, /deepseek-v4-pro · high[\s\S]*deepseek-flash · low[\s\S]*deepseek-v4-pro · max/);
             } else {
               assert.equal(writes, 0);
               assert.equal(title, (en ? 'Custom · ' : '自定义接入 · ') + (custom === 1 ? 'Anthropic' : 'OpenAI-compatible'));
-              assert.deepEqual(items, [...tierLabels, en ? 'Endpoint & API key' : '端点与密钥', reset]);
+              assert.deepEqual(items, [...tierLabels, endpointLabel, reset, testLabel, switchLabel]);
               assert.match(text, /primary · high[\s\S]*screen · off[\s\S]*reason · max[\s\S]*localhost · /);
             }
           } else if (items[0] === native) {
@@ -888,7 +891,7 @@ test('native tiers survive an in-memory custom round trip and primary effort cha
     async loadBalance(cfg) { snapshots.push(cfg.routing); return undefined; },
     async pick(items, title, frame) {
       assert(steps.length, title);
-      if (title === 'DeepSeek official' && items.length === 4) {
+      if (title === 'DeepSeek official' && items.length === 6) {
         const text = frame.render(0, false, undefined, { columns: 80, rows: 24 }).join('\n');
         assert(text.includes(writes.length === 3 ? 'deepseek-v4-pro · low' : 'deepseek-v4-pro · off'), text);
       }

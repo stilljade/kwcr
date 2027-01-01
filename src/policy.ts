@@ -1,4 +1,5 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
 import { categories, hasCoverageGap, type FileDiff, type Finding, type PriorIdentity, type ReReviewInput, type ReviewMeta, type ReviewResult, type Severity, type SourceView } from './types.js';
 import { evidenceFor, registerEvidence } from './review/loop.js';
@@ -45,11 +46,11 @@ export function readSafeRegularFile(file: string, maxBytes: number, label: strin
   }
 }
 
-export function globToRegExp(raw: string): RegExp {
+function globPattern(raw: string): string {
   let pattern = raw.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
   if (pattern.endsWith('/')) pattern += '**';
   pattern = pattern.replace(/\*{3,}/g, '**').replace(/(?:\/\*\*){2,}/g, '/**');
-  let out = '^';
+  let out = '';
   for (let i = 0; i < pattern.length; i++) {
     if (pattern.startsWith('**/', i)) { out += '(?:.+/)?'; i += 2; }
     else if (pattern.startsWith('/**', i) && i + 3 === pattern.length) { out += '(?:/.*)?'; i += 2; }
@@ -58,7 +59,21 @@ export function globToRegExp(raw: string): RegExp {
     else if (pattern[i] === '?') out += '[^/]';
     else out += pattern[i].replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
-  return new RegExp(out + '$');
+  return out;
+}
+
+export function globToRegExp(raw: string): RegExp {
+  return new RegExp('^' + globPattern(raw) + '$');
+}
+
+function diagnosticFilter(globs: readonly string[], aliases: string[]) {
+  const boundary = '[^\\p{L}\\p{N}_.-]';
+  const patterns = [...globs.map(globPattern), ...aliases.map(path => path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))];
+  const references = patterns.map(pattern => new RegExp(`(?:^|${boundary})${pattern}(?=$|${boundary})`, 'u'));
+  return (line: string) => {
+    const normalized = line.replaceAll('\\', '/');
+    return !references.some(re => re.test(normalized));
+  };
 }
 
 class SuppressionIds extends Set<string> {
@@ -108,8 +123,10 @@ export function formatDiagnostics(rawText: string, changedPaths: readonly string
 
 export async function prepareReviewInputs(options: {
   source: SourceView; configPath?: string; baselinePath?: string; diagnosticsPath?: string;
+  extraDiagnostics?: string;
+  collectDiagnostics?: (paths: readonly string[], includeLine: (line: string) => boolean) => Promise<string>;
   contextPath?: string; cliFailOn?: 'p0' | 'p1'; signal?: AbortSignal;
-}): Promise<{ source: SourceView; context?: string; failOn: 'p0' | 'p1'; ignoreIds: Set<string>; policyHash: string }> {
+}): Promise<{ source: SourceView; context?: string; diagnostics?: string; failOn: 'p0' | 'p1'; ignoreIds: Set<string>; policyHash: string }> {
   const { source, configPath, baselinePath, diagnosticsPath, contextPath, cliFailOn, signal } = options;
   const rawFiles = await source.diff(signal);
   const policyLimitations: string[] = [];
@@ -141,7 +158,7 @@ export async function prepareReviewInputs(options: {
   const matches = (path: string) => matchers.some(re => re.test(path));
   const excludedPaths = new Set<string>();
   let filteredFiles: FileDiff[] = rawFiles;
-  if (matchers.length) {
+  if (matchers.length || source.isExcluded) {
     filteredFiles = rawFiles.filter(({ path, oldPath }) => {
       if (!matches(path) && !source.isExcluded?.(path)) return true;
       excludedPaths.add(path);
@@ -162,9 +179,17 @@ export async function prepareReviewInputs(options: {
   if (policy.rules?.length) {
     sections.push('Repository review rules:\n' + policy.rules.map(rule => `- ${sanitizeOutbound(redactText(rule))}`).join('\n'));
   }
-  if (diagnosticsPath !== undefined) {
-    const formatted = formatDiagnostics(readSafeRegularFile(diagnosticsPath, MAX_DIAGNOSTICS_BYTES, 'Diagnostics'), filteredFiles.map(f => f.path));
-    if (formatted) sections.push(formatted);
+  let diagnostics: string | undefined;
+  if (diagnosticsPath !== undefined || options.extraDiagnostics || options.collectDiagnostics) {
+    const supplied = diagnosticsPath === undefined ? '' : readSafeRegularFile(diagnosticsPath, MAX_DIAGNOSTICS_BYTES, 'Diagnostics');
+    const includeLine = diagnosticFilter(policy.exclude ?? [], [...excludedPaths].filter(path => !matches(path)));
+    const checked = filteredFiles.filter(f => f.status === 'checked' && !f.deleted).map(f => f.path);
+    const collected = await options.collectDiagnostics?.(checked, includeLine);
+    const raw = [supplied, options.extraDiagnostics, collected].filter(Boolean).join('\n');
+    const allowed = excludedPaths.size || matchers.length
+      ? sanitizeOutbound(stripVTControlCharacters(redactText(raw))).split(/\r\n?|\n/).filter(includeLine).join('\n') : raw;
+    diagnostics = formatDiagnostics(allowed, filteredFiles.map(f => f.path)) || undefined;
+    if (diagnostics) sections.push(diagnostics);
   }
 
   const wrappedSource: SourceView = {
@@ -184,11 +209,11 @@ export async function prepareReviewInputs(options: {
     checkFreshness: sig => source.checkFreshness(sig),
   };
   const failOn = cliFailOn ?? policy.failOn ?? 'p0';
-  const policyHash = hash(JSON.stringify({ exclude: policy.exclude ?? [], rules: policy.rules ?? [], ignoreIds: policy.ignoreIds ?? [], failOn })).slice(0, 16);
+  const policyHash = hash(JSON.stringify({ exclude: policy.exclude ?? [], rules: policy.rules ?? [], ignoreIds: policy.ignoreIds ?? [], failOn, diagnostics })).slice(0, 16);
   return {
     source: wrappedSource,
     context: sections.length ? sections.join('\n\n') : undefined,
-    failOn, policyHash,
+    diagnostics, failOn, policyHash,
     ignoreIds,
   };
 }

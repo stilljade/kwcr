@@ -109,7 +109,7 @@ export type ReviewOptions = {
   shard?: boolean; reReview?: ReReviewInput; diagnostics?: string;
   routing?: ModelRouting; modelDefaults?: ModelOverride; deep?: boolean; resume?: boolean; checkpoint?: { repoHash: string; policyHash: string; model: string; protectedDirs?: string[]; secrets?: string[] };
 };
-export type ReviewEvent = { stage: 'fingerprint' | 'route' | 'diff' | 'turn' | 'tool' | 'verifier' | 'shard' | 'final'; detail: unknown };
+export type ReviewEvent = { stage: 'fingerprint' | 'route' | 'oracle' | 'diff' | 'turn' | 'tool' | 'verifier' | 'shard' | 'final'; detail: unknown };
 export type ReviewResult = {
   status: 'COMPLETE' | 'PARTIAL' | 'STALE' | 'FAILED';
   exitCode: 0 | 1 | 2 | 3;

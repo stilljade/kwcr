@@ -5,8 +5,9 @@ import { parseArgs } from 'node:util';
 import { findPreviousReport, resolveReportRoot, saveReviewReport, validateReportRoot } from './archive.js';
 import { canResume } from './checkpoint.js';
 import { checkpointModel, configuredModel, configLanguage, loadConfig } from './config.js';
-import { applySuppression, formatDiagnostics, MAX_DIAGNOSTICS_BYTES, prepareReviewInputs, readSafeRegularFile, resolveReReview } from './policy.js';
+import { applySuppression, prepareReviewInputs, resolveReReview } from './policy.js';
 import { git } from './repo/git.js';
+import { runStaticChecks } from './repo/oracle.js';
 import { createSource } from './repo/view.js';
 import { review } from './review/loop.js';
 import { interactive, waitNextAction } from './interactive.js';
@@ -26,6 +27,7 @@ const checkHelp = (lang: Language) => [
     ['--baseline FILE', '用基线或历史报告抑制已知非密钥问题', 'Suppress known non-secret findings from a baseline or report'],
     ['--previous FILE|auto', '复核旧 P0/P1，与 --baseline 互斥', 'Recheck prior P0/P1 findings. Excludes --baseline'],
     ['--diagnostics FILE', '注入可信静态诊断（如 tsc/eslint）', 'Add trusted diagnostics (tsc, eslint)'],
+    ['--checks', '在可信工作树运行本地 tsc、ruff、go vet（默认关闭）', 'Run local tsc, ruff and go vet in a trusted worktree (default: off)'],
     ['--fail-on p0|p1', '阻断级别（默认 p0）', 'Block at this severity (default: p0)'],
     ['--max-steps N', '探索轮数上限（1..200，另有收尾及最多三轮纠错）', 'Exploration turns (1..200), plus closing and up to three repairs'],
     ['--max-tokens N', '跨分片总 Token 预算（>=20000）', 'Global token limit across shards (>=20000)'],
@@ -73,7 +75,7 @@ async function session(): Promise<number> {
     animate = false;
     if (!action || controller.signal.aborted) break;
     repoDir = action.repoDir;
-    const label = displayText(action.label, outputSecrets()), root = action.repoDir, arg = action.args.at(-1)!;
+    const label = displayText(action.label, outputSecrets()), root = action.repoDir, arg = action.args.filter(item => item !== '--checks').at(-1)!;
     currentReview = new AbortController();
     const signal = AbortSignal.any([controller.signal, currentReview.signal]);
     let show: ((nested: boolean) => ReturnType<typeof inspectReport>) | undefined;
@@ -152,7 +154,7 @@ async function main(input: string[], signal: AbortSignal, label?: string,
   if (command !== 'check') throw new Error(t('未知命令，请查看 --help。', 'Unknown command. See --help.'));
   const { values } = parseArgs({ args, options: {
     ...common, repo: { type: 'string' }, range: { type: 'string' }, commit: { type: 'string', multiple: true },
-    parent: { type: 'string' }, staged: { type: 'boolean' }, working: { type: 'boolean' },
+    parent: { type: 'string' }, staged: { type: 'boolean' }, working: { type: 'boolean' }, checks: { type: 'boolean', default: false },
     context: { type: 'string' }, config: { type: 'string' }, baseline: { type: 'string' }, diagnostics: { type: 'string' },
     'fail-on': { type: 'string' }, 'max-steps': { type: 'string' }, 'max-tokens': { type: 'string' },
     'max-duration': { type: 'string' }, 'no-shard': { type: 'boolean' }, deep: { type: 'boolean' }, resume: { type: 'boolean' },
@@ -206,10 +208,14 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     trace = createTrace({ path: values.trace, explain: values.explain, protectedDirs, secrets });
     progress.phase('policy');
     const prepared = await prepareReviewInputs({ source: rawSource, configPath: values.config, baselinePath: values.baseline,
-      contextPath: values.context, cliFailOn: failOn, signal });
-    const diagnostics = values.diagnostics === undefined ? undefined : formatDiagnostics(
-      readSafeRegularFile(values.diagnostics, MAX_DIAGNOSTICS_BYTES, 'Diagnostics'), (await prepared.source.diff(signal)).map(f => f.path));
-    if (diagnostics) prepared.context = [prepared.context, diagnostics].filter(Boolean).join('\n\n');
+      contextPath: values.context, cliFailOn: failOn, signal, diagnosticsPath: values.diagnostics,
+      collectDiagnostics: values.checks ? async (paths, includeLine) => {
+        progress.phase('oracle');
+        const { rawText, summary } = await runStaticChecks(protectedDirs[0], paths, signal, { includeLine });
+        trace?.emit({ stage: 'oracle', detail: { tools: summary, bytes: Buffer.byteLength(rawText) } });
+        return rawText;
+      } : undefined,
+    });
     prepared.source.listPaths = rawSource.listPaths?.bind(rawSource);
     prepared.source.searchBatch = rawSource.searchBatch?.bind(rawSource);
     const meta = { ...rawSource.meta!, repoHash: hash(realpathSync.native(protectedDirs[0])).slice(0, 16), policyHash: prepared.policyHash };
@@ -233,7 +239,7 @@ async function main(input: string[], signal: AbortSignal, label?: string,
     const reReview = values.previous === undefined ? undefined : await resolveReReview(previous, meta, historySource, signal);
     progress.phase('analyze');
     const rawResult = await review(prepared.source, configuredModel(config), {
-      deep: values.deep, routing: config.routing, resume: values.resume, diagnostics,
+      deep: values.deep, routing: config.routing, resume: values.resume, diagnostics: prepared.diagnostics,
       modelDefaults: { model: config.model ?? 'deepseek-flash', thinking: config.thinking,
         effort: config.effort ?? (config.provider === 'openai' ? undefined : 'high') },
       ...((!values['no-save'] || values.resume || process.env.KWCR_CHECKPOINT_DIR?.trim()) && {

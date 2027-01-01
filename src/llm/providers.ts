@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { CanonicalMessage, ModelClient, StopReason, ToolDefinition } from '../types.js';
-import { applyBilling, chunks, emptyUsage, postWithRetry, readJsonBody, sseEvents, streamAppender, isLoopbackEndpoint, safeEndpoint, type ClientConfig } from './deepseek.js';
+import { applyBilling, chatClient, chunks, emptyUsage, postWithRetry, readJsonBody, sseEvents, streamAppender, isLoopbackEndpoint, safeEndpoint, type ClientConfig } from './deepseek.js';
 import { ModelError, createRateLimiter } from './errors.js';
 import { within } from '../review/protocol.js';
 import { displayText } from '../security/guard.js';
@@ -64,22 +64,6 @@ export async function fetchModels(
 }
 
 const count = z.int().nonnegative();
-const openaiResponseSchema = z.object({
-  choices: z.array(z.object({
-    finish_reason: z.enum(['stop', 'tool_calls', 'length', 'content_filter', 'function_call']).nullish(),
-    message: z.object({
-      role: z.literal('assistant').optional(), content: z.string().nullish(), reasoning_content: z.string().nullish(), reasoning: z.string().nullish(),
-      tool_calls: z.array(z.object({
-        id: z.string().min(1), type: z.literal('function').optional(), function: z.object({ name: z.string().min(1), arguments: z.string() }),
-      })).nullish(),
-    }),
-  })).min(1),
-  usage: z.object({
-    prompt_tokens: count, completion_tokens: count, prompt_cache_hit_tokens: count.optional(),
-    prompt_tokens_details: z.object({ cached_tokens: count.optional() }).nullish(),
-    completion_tokens_details: z.object({ reasoning_tokens: count.optional() }).nullish(),
-  }).nullish(),
-});
 const anthropicBlock = z.object({
   type: z.string(), text: z.string().optional(), thinking: z.string().optional(), signature: z.string().optional(), data: z.string().optional(),
   id: z.string().optional(), name: z.string().optional(), input: z.unknown().optional(),
@@ -93,65 +77,8 @@ const anthropicResponseSchema = z.object({
   usage: anthropicUsage.nullish(),
 });
 
-function openaiWire(message: CanonicalMessage) {
-  if (message.role === 'tool') return { role: 'tool', tool_call_id: message.toolCallId, content: message.content ?? '' };
-  if (message.role !== 'assistant') return { role: message.role, content: message.content ?? '' };
-  const tool_calls = message.toolCalls?.map(({ id, name, arguments: args }) => ({ id, type: 'function', function: { name, arguments: args } }));
-  return {
-    role: 'assistant', content: message.content ?? null, ...(tool_calls?.length ? { tool_calls } : {}),
-    ...(message.reasoningContent !== undefined ? { reasoning_content: message.reasoningContent } : {}),
-  };
-}
-
 export function openaiClient(config: ClientConfig): ModelClient {
-  const limiter = createRateLimiter();
-  const fetchImpl = config.fetchImpl ?? fetch, model = config.model ?? customModels.openai;
-  const timeoutMs = config.timeoutMs, maxBytes = config.maxResponseBytes ?? 4 * 1024 * 1024;
-  const endpoint = safeEndpoint(config.baseUrl, defaultUrls.openai);
-  const apiKey = config.apiKey.trim();
-  if ((!apiKey && !isLoopbackEndpoint(endpoint)) || !model.trim()) throw new Error('Missing API key or model');
-  const headers = { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) };
-  const firstParty = endpoint.origin === 'https://api.openai.com';
-  endpoint.pathname = endpoint.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/, '').replace(/\/+$/, '') + '/chat/completions';
-  return {
-    async complete(messages, tools, signal, maxOutputTokens, maxAttempts = 3, onAttempts, override) {
-      const activeModel = override?.model?.trim() || model;
-      const useThinking = override?.thinking ?? config.thinking ?? true;
-      const depth = override?.effort ?? config.effort;
-      const reasoningModel = /^(?:gpt-[5-9](?:$|[.-])|(?:o1|o3|o4)(?:$|-))/i.test(activeModel);
-      const tokenLimit = firstParty ? { max_completion_tokens: maxOutputTokens } : { max_tokens: maxOutputTokens };
-      const effort = useThinking && depth && firstParty
-        ? { reasoning_effort: depth === 'max' ? 'high' : depth } : {};
-      const body = {
-        model: activeModel, messages: messages.map(openaiWire), ...(tools.length ? { tools } : {}), stream: false,
-        ...tokenLimit, ...effort, ...(!useThinking && !reasoningModel ? { temperature: 0 } : {}),
-      };
-      const { rawBody, attempt } = await postWithRetry({
-        limiter, endpoint, headers, body, apiKey, fetchImpl, timeoutMs, maxBytes, signal, maxAttempts, onAttempts,
-      });
-      const parsed = openaiResponseSchema.safeParse(rawBody);
-      if (!parsed.success) throw new ModelError('Invalid model response schema', attempt);
-      const { choices: [{ finish_reason, message }], usage: reported } = parsed.data;
-      const stopReason: StopReason = finish_reason === 'function_call' ? 'tool_calls' : finish_reason ?? (message.tool_calls?.length ? 'tool_calls' : 'stop');
-      const usage = emptyUsage();
-      usage.requests = attempt;
-      usage.unknownBilling = !reported;
-      if (reported) {
-        usage.promptTokens = reported.prompt_tokens;
-        const cachedTokens = reported.prompt_tokens_details?.cached_tokens ?? reported.prompt_cache_hit_tokens ?? 0;
-        usage.unknownBilling = cachedTokens > usage.promptTokens;
-        usage.cacheHitTokens = Math.min(usage.promptTokens, cachedTokens);
-        usage.cacheMissTokens = usage.promptTokens - usage.cacheHitTokens;
-        usage.completionTokens = reported.completion_tokens;
-        usage.reasoningTokens = reported.completion_tokens_details?.reasoning_tokens ?? 0;
-      }
-      applyBilling(usage, config.prices, activeModel, 'USD');
-      return { stopReason, usage, message: {
-        role: 'assistant', content: message.content ?? null, reasoningContent: message.reasoning_content ?? message.reasoning ?? undefined,
-        toolCalls: message.tool_calls?.map(call => ({ id: call.id, name: call.function.name, arguments: call.function.arguments })),
-      } };
-    },
-  };
+  return chatClient(config, 'openai', customModels.openai, defaultUrls.openai);
 }
 
 const streamUsage = anthropicUsage.partial();

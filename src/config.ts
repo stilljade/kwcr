@@ -20,7 +20,7 @@ const configKeys = [
   'DEEPSEEK_DEEP_MODEL', 'DEEPSEEK_DEEP_EFFORT', 'DEEPSEEK_PRICES',
   'KWCR_PROVIDER', 'KWCR_API_KEY', 'KWCR_MODEL', 'KWCR_BASE_URL', 'KWCR_THINKING', 'KWCR_REASONING_EFFORT',
   'KWCR_FAST_MODEL', 'KWCR_FAST_EFFORT', 'KWCR_DEEP_MODEL', 'KWCR_DEEP_EFFORT',
-  'KWCR_CUSTOM_PROFILE', 'KWCR_CUSTOM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'KWCR_LANG',
+  'KWCR_CUSTOM_PROFILE', 'KWCR_CUSTOM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'KWCR_LANG', 'KWCR_CHECKS',
 ] as const;
 type ConfigKey = typeof configKeys[number];
 type Entries = Partial<Record<ConfigKey, string>>;
@@ -101,7 +101,7 @@ const customProfile = z.strictObject({
 export type SavedCustomProfile = z.infer<typeof customProfile>;
 export type SavedDeepSeekProfile = Omit<SavedCustomProfile, 'provider' | 'baseUrl'>;
 
-function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint: boolean, locale = get('KWCR_LANG')): ClientConfig & { lang: Language; routing?: ModelRouting; savedCustom?: SavedCustomProfile; savedDeepSeek?: SavedDeepSeekProfile } {
+function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint: boolean, locale = get('KWCR_LANG')): ClientConfig & { lang: Language; checks: boolean; routing?: ModelRouting; savedCustom?: SavedCustomProfile; savedDeepSeek?: SavedDeepSeekProfile } {
   const lang = get('KWCR_LANG') ?? 'zh';
   const invalid = (key: ConfigKey) => new Error(locale === 'en' ? `Invalid ${key}.` : `${key} 无效。`);
   if (lang !== 'zh' && lang !== 'en') throw invalid('KWCR_LANG');
@@ -155,6 +155,8 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
     throw invalid('DEEPSEEK_PRICES');
   }
   const model = get('KWCR_MODEL') ?? (provider === 'deepseek' ? get('DEEPSEEK_MODEL') : customModels[provider]);
+  const rawChecks = get('KWCR_CHECKS');
+  if (rawChecks !== undefined && rawChecks !== 'enabled' && rawChecks !== 'disabled') throw invalid('KWCR_CHECKS');
   const routing: ModelRouting = {};
   if (fastModel || fastEffort) {
     routing.fast = { ...(fastModel && { model: fastModel }),
@@ -178,7 +180,7 @@ function settings(get: (key: ConfigKey) => string | undefined, validateEndpoint:
       && { savedDeepSeek: retainKey(native, get('DEEPSEEK_API_KEY')) }),
     ...(routing.standard && { routing }),
     ...(rawProvider ? { provider } : {}),
-    lang, apiKey: get('KWCR_API_KEY') ?? (official ? get(vendorKeys[provider]) : undefined) ?? '', model, baseUrl, thinking: thinking !== 'disabled', effort, prices,
+    lang, checks: rawChecks === 'enabled', apiKey: get('KWCR_API_KEY') ?? (official ? get(vendorKeys[provider]) : undefined) ?? '', model, baseUrl, thinking: thinking !== 'disabled', effort, prices,
   };
 }
 
