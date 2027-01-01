@@ -1,3 +1,4 @@
+import { blobBatches } from './blobs.js';
 import { hasLink } from '../security/paths.js';
 import { binaryPath, searchBatch, searchSource, safePath } from './search.js';
 import { createHash } from 'node:crypto';
@@ -299,7 +300,13 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
   async function workingDiff(active?: AbortSignal): Promise<FileDiff[]> {
     const files: FileDiff[] = [];
     const tracked = base ? nul(initialTracked).filter((_, index) => index % 2 === 1) : headTree.keys();
-    for (const path of new Set([...tracked, ...initialFlagged, ...nul(initialUntracked)])) {
+    const paths = new Set([...tracked, ...initialFlagged, ...nul(initialUntracked)]);
+    const batches = blobBatches(root, paths, path => {
+      const entry = baseTree.get(path);
+      return safePath(path) && entry?.size !== undefined && /^(100|120000)/.test(entry.mode)
+        ? [{ oid: entry.oid, size: entry.size }] : [];
+    }, active);
+    for await (const { group, data } of batches) for (const path of group) {
       const left = baseTree.get(path), right = await snapshot(path, active);
       if (!left && !right.mode) continue;
       let before = '';
@@ -308,7 +315,7 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
       const oldBinary = left?.mode.startsWith('100') && (left.size ?? 0) > gitLimit && binaryAsset(path);
       try {
         if (!oldBinary && safePath(path) && left && /^(100|120000)/.test(left.mode)) {
-          const bytes = await gitBytes(root, ['cat-file', 'blob', left.oid], active);
+          const bytes = data.get(left.oid) ?? await gitBytes(root, ['cat-file', 'blob', left.oid], active);
           sameBytes = !right.oversized && hash(bytes) === right.digest;
           if (left.mode === right.mode && sameBytes) continue;
           before = bytes.toString('utf8');
@@ -382,43 +389,57 @@ export async function createSource(directory: string, input: Mode, signal?: Abor
       if (size === undefined || size > gitLimit) return size !== undefined && binaryAsset(path) ? 'skipped_binary' : 'skipped_budget';
     };
     let budgetGap = false, unmatchedPatch = false;
-    const targets = await Promise.all(entries.map(async ({ oldMode, newMode, change, from, path }): Promise<PatchTarget> => {
-      active?.throwIfAborted();
-      const left = baseTree.get(from), right = headTree.get(path);
-      const file: FileDiff = { path, oldPath: from === path ? undefined : from, deleted: change === 'D', status: 'checked', lines: [] };
-      const result = { file, from, contentChanged: false };
-      const oldKnown = sizeStatus(from, left) ?? classify(from, '', oldMode);
-      const newKnown = sizeStatus(path, right) ?? classify(path, '', newMode);
-      if (!safePath(path) || !safePath(from)) file.status = 'skipped_sensitive';
-      else if (oldKnown === 'skipped_budget' || newKnown === 'skipped_budget' || (from !== path && sizeStatus(from, headTree.get(from)) === 'skipped_budget')) {
-        file.status = 'skipped_budget';
-        budgetGap = true;
-      } else {
-        try {
-          const probeOld = oldKnown === 'checked' || (oldKnown !== 'skipped_binary' && !file.deleted && newKnown === 'checked' && !hasCoverageGap({ path: from, status: oldKnown }));
-          const oldText = probeOld ? await object(left, active) : '';
-          const oldStatus = probeOld ? classify(from, oldText, oldMode) : oldKnown;
-          const existingNonGenerated = Boolean(left?.mode.startsWith('100')) && oldStatus !== 'skipped_generated';
-          const skippedMove = from !== path && oldStatus === 'checked' && (newKnown === 'skipped_generated' || newKnown === 'skipped_lockfile');
-          const newText = newKnown === 'checked' || skippedMove ? await object(right, active) : '';
-          const newStatus = newKnown === 'checked' ? classify(path, newText, newMode, { existingNonGenerated }) : newKnown;
-          if (existingNonGenerated && newStatus === 'checked' && classify(path, newText, newMode) === 'skipped_generated') {
-            if (!limitations.includes(generatedNote)) limitations.push(generatedNote);
-          }
-          file.status = diffStatus(from, file.deleted, oldStatus, newStatus);
-          // A rename into a skipped path can retain a credential without adding a single patch line.
-          if (skippedMove && localKeyLines(newText, path).size) file.status = 'skipped_sensitive';
-          result.contentChanged = oldText !== newText;
-          if (file.status === 'checked' && left && right && left.oid === right.oid && oldMode !== newMode) file.lines = modeChange(oldMode, newMode);
-          if (probeOld || oldKnown === 'skipped_binary') recordLocalKeys(file, oldText, newText);
-        } catch {
-          active?.throwIfAborted();
+    const batches = blobBatches(root, entries, ({ oldMode, newMode, from, path }) => {
+      if (!safePath(path) || !safePath(from)) return [];
+      const blobs = [];
+      for (const [name, mode, entry] of [[from, oldMode, baseTree.get(from)], [path, newMode, headTree.get(path)]] as const) {
+        if (!entry?.mode.startsWith('100') || classify(name, '', mode) !== 'checked') continue;
+        const size = entry.size ?? sizes.get(entry.oid);
+        if (size !== undefined && size <= gitLimit) blobs.push({ oid: entry.oid, size });
+      }
+      return blobs;
+    }, active);
+    const targets: PatchTarget[] = [];
+    for await (const { group, data } of batches) {
+      const text = async (entry?: Entry) => entry && data.has(entry.oid) ? data.get(entry.oid)!.toString('utf8') : object(entry, active);
+      for (const { oldMode, newMode, change, from, path } of group) {
+        active?.throwIfAborted();
+        const left = baseTree.get(from), right = headTree.get(path);
+        const file: FileDiff = { path, oldPath: from === path ? undefined : from, deleted: change === 'D', status: 'checked', lines: [] };
+        const result = { file, from, contentChanged: false };
+        const oldKnown = sizeStatus(from, left) ?? classify(from, '', oldMode);
+        const newKnown = sizeStatus(path, right) ?? classify(path, '', newMode);
+        if (!safePath(path) || !safePath(from)) file.status = 'skipped_sensitive';
+        else if (oldKnown === 'skipped_budget' || newKnown === 'skipped_budget' || (from !== path && sizeStatus(from, headTree.get(from)) === 'skipped_budget')) {
           file.status = 'skipped_budget';
           budgetGap = true;
+        } else {
+          try {
+            const probeOld = oldKnown === 'checked' || (oldKnown !== 'skipped_binary' && !file.deleted && newKnown === 'checked' && !hasCoverageGap({ path: from, status: oldKnown }));
+            const oldText = probeOld ? await text(left) : '';
+            const oldStatus = probeOld ? classify(from, oldText, oldMode) : oldKnown;
+            const existingNonGenerated = Boolean(left?.mode.startsWith('100')) && oldStatus !== 'skipped_generated';
+            const skippedMove = from !== path && oldStatus === 'checked' && (newKnown === 'skipped_generated' || newKnown === 'skipped_lockfile');
+            const newText = newKnown === 'checked' || skippedMove ? await text(right) : '';
+            const newStatus = newKnown === 'checked' ? classify(path, newText, newMode, { existingNonGenerated }) : newKnown;
+            if (existingNonGenerated && newStatus === 'checked' && classify(path, newText, newMode) === 'skipped_generated') {
+              if (!limitations.includes(generatedNote)) limitations.push(generatedNote);
+            }
+            file.status = diffStatus(from, file.deleted, oldStatus, newStatus);
+            // A rename into a skipped path can retain a credential without adding a single patch line.
+            if (skippedMove && localKeyLines(newText, path).size) file.status = 'skipped_sensitive';
+            result.contentChanged = oldText !== newText;
+            if (file.status === 'checked' && left && right && left.oid === right.oid && oldMode !== newMode) file.lines = modeChange(oldMode, newMode);
+            if (probeOld || oldKnown === 'skipped_binary') recordLocalKeys(file, oldText, newText);
+          } catch {
+            active?.throwIfAborted();
+            file.status = 'skipped_budget';
+            budgetGap = true;
+          }
         }
+        targets.push(result);
       }
-      return result;
-    }));
+    }
 
     const candidates = targets.filter(entry => entry.file.status === 'checked' && entry.contentChanged);
     let retries = Math.max(200, candidates.length * 2);

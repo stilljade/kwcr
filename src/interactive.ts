@@ -49,6 +49,7 @@ type MenuOptions = {
   columns?: number; rows?: number; color?: boolean;
   onReview?: (label: string) => void;
   balance?: BalanceInfo;
+  initialBalance?: { request: Promise<BalanceInfo | undefined>; controller: AbortController };
   loadModels?: (cfg: Settings) => Promise<ModelListResult>;
   loadBalance?: (cfg: Settings) => Promise<BalanceInfo | undefined>;
 };
@@ -79,6 +80,13 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
   const nav = createPager(), fit = (text: string) => displaySetting(text, config);
   let repo = options.repo;
   let balance = options.balance;
+  const pending = options.initialBalance;
+  let redraw: (() => void) | undefined;
+  void pending?.request.then(info => {
+    if (!info || signal?.aborted || pending.controller.signal.aborted) return;
+    balance = info;
+    redraw?.();
+  }).catch(() => {});
   let repoArgs: string[] = [];
   let status: string | undefined;
   let paintStatus = style.ok;
@@ -90,7 +98,12 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
   const update = (values: Parameters<typeof saveConfig>[0], settings: Partial<Settings>) => {
     signal?.throwIfAborted();
     save(values);
+    const previous = config;
     config = reload?.() ?? { ...config, ...settings };
+    if (previous.provider !== config.provider || previous.apiKey !== config.apiKey || previous.baseUrl !== config.baseUrl) {
+      pending?.controller.abort();
+      balance = undefined;
+    }
   };
   let deepSeekDefaults = isDeepSeek(config) ? config : undefined;
   const saveModel = (model: string) => {
@@ -741,6 +754,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
   };
   const frame: Frame = {
     mount(draw) {
+      redraw = draw;
       let controller: AbortController | undefined, previous: string | undefined;
       refresh = () => {
         const target = plan(), id = target?.arg ?? '';
@@ -760,7 +774,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
         clearInterval(timer);
         if (animation) { animation = undefined; draw(); }
       }, 45).unref() : undefined;
-      return () => { clearInterval(timer); controller?.abort(); preview = undefined; };
+      return () => { redraw = undefined; pending?.controller.abort(); clearInterval(timer); controller?.abort(); preview = undefined; };
     },
     action(key) {
       animation = undefined;
@@ -837,6 +851,7 @@ export async function selectAction(config: Settings, ask: Prompt, save: typeof s
   if (!config.apiKey.trim() && !allowsKeyless(config)) await keyPrompt(true);
   while (!signal?.aborted) {
     const choice = options.pick ? await options.pick(menu(), t('本次审查','Review'), frame) : await pick(menu(), t('代码审查', 'Code Review'), { main: true, meta });
+    pending?.controller.abort();
     if (choice === undefined || signal?.aborted) return;
     status = undefined;
     if (choice === 11) { await options.last?.show(); continue; }
@@ -873,6 +888,7 @@ export async function interactive(
   let started = color && session.animate !== false && !process.env.KWCR_NO_ANIMATION ? Date.now() : undefined;
   let bootTimer: ReturnType<typeof setInterval> | undefined;
   const initialConfig = loadConfig();
+  const controller = new AbortController();
   const drawBoot = (clear = false) => {
     const { w, p, center, finish } = canvas(liveCols(), liveRows(), color);
     const msg = initialConfig.lang === 'en' ? 'Loading repository and balance…' : '正在读取仓库与账户状态…';
@@ -891,10 +907,11 @@ export async function interactive(
       if (started) stdin.once('readable', skipSweep);
       bootTimer = setInterval(drawBoot, 45).unref();
     }
-    const [repo, balance] = await Promise.all([probeRepo(activeRepoDir, inputSignal), fetchBalance(initialConfig, inputSignal)]);
+    const request = fetchBalance(initialConfig, AbortSignal.any([controller.signal, inputSignal])).catch(() => undefined);
+    const repo = await probeRepo(activeRepoDir, inputSignal);
     clearBoot();
     const args = await selectAction(initialConfig, (text, secret) => prompt.ask(wrapCols(displayText(text, ''),Math.max(2,liveCols()-1),true).join('\n'),secret), saveConfig, {
-      ...session, started, repo, balance, signal: inputSignal, reload: loadConfig, columns: liveCols(), rows: liveRows(), color,
+      ...session, started, repo, initialBalance: { request, controller }, signal: inputSignal, reload: loadConfig, columns: liveCols(), rows: liveRows(), color,
       loadModels: config => {
         if (raw) {
           const { center, finish } = canvas(liveCols(), liveRows(), color);
@@ -917,6 +934,7 @@ export async function interactive(
   } catch (error) {
     if (!inputSignal.aborted && !(error instanceof Error && error.name === 'AbortError')) throw error;
   } finally {
+    controller.abort();
     clearBoot();
     prompt.close();
     if (raw) stdout.write('\x1b[?1049l\x1b[?25h');
