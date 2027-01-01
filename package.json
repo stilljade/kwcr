@@ -1,6 +1,6 @@
 {
   "name": "@stilljade/kwcr",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Physically read-only, evidence-verified Git code review CLI agent with a single runtime dependency.",
   "license": "MIT",
   "publishConfig": {
