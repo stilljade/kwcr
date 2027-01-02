@@ -11,7 +11,7 @@ import { closeInstruction, fence, fingerprint, sharedStateCheck, systemPrompt } 
 import { executeShardedReview, exceedsShardThreshold, sizeCheckedDiffs } from './shard.js';
 import { collectContextSlices, sliceInstruction } from './slicer.js';
 import { covers, definitions as standardDefinitions, diffEvidence, prepare, providedEvidence, toolError, type DeliveredRead, type Ledger, type Submission } from './tools.js';
-import { deduplicate, localFindings, verify } from './verify.js';
+import { createTestWeakeningScanner, deduplicate, localFindings, verify } from './verify.js';
 import { chargedTokens, deltaEstimate, inputEstimate, requestTurn, validCacheSplit } from './protocol.js';
 import { finishReReview, headLookup, inspectPriorSecrets, priorCoordinates, redactReview, reReviewDefinitions, reReviewSubmitSchema, reReviewUserNote, selectFocusFiles, type ResolutionDraft } from './rereview.js';
 
@@ -143,6 +143,7 @@ export async function runSingleReview(
   const usage = emptyUsage(), limitations = [...source.limitations];
   const ledger: Ledger = new Map(), delivered: Ledger = new Map(), localLedger: Ledger = new Map();
   const findings: Finding[] = [], pending = new Set<string>();
+  let local: Finding[] = [];
   const answer: { submission?: Submission & { resolutions?: ResolutionDraft[] } } = {};
   let status: ReviewResult['status'] = 'PARTIAL', spent = 0, dedupHits = 0;
   let coverage: FileCoverage[] = [], snapshot: FileDiff[] | undefined, fpPaths: string[] | undefined;
@@ -162,7 +163,8 @@ export async function runSingleReview(
     coverage = files.map(({ path, status }) => ({ path, status }));
     snapshot = focus?.all ?? files;
     checkBudget();
-    if (!internal?.skipLocal) findings.push(...localFindings(snapshot, localLedger));
+    local = internal?.skipLocal ? [] : localFindings(snapshot, localLedger);
+    findings.push(...local);
     limitations.splice(0, limitations.length, ...source.limitations);
     fpPaths = internal?.precomputedFingerprintPaths ?? await source.listFingerprintPaths(signal);
     const repo = fingerprint(fpPaths);
@@ -189,6 +191,7 @@ export async function runSingleReview(
       ...(thinking !== false && effort && { effort }), ...(thinking !== undefined && { thinking }) } });
     const core = checked.filter(f => riskTier(f.path) < 2), initial = [], deferred = [];
     let bytes = Math.min(400_000, maxTokens);
+    let scanWeakening: ReturnType<typeof createTestWeakeningScanner> | undefined;
     for (const file of checked) {
       const diff = redactText(renderDiff(file)), size = Buffer.byteLength(diff);
       if (!options.deep && !light && !internal?.forceReview && core.length && optionalDiff(file.path, size)) {
@@ -198,8 +201,10 @@ export async function runSingleReview(
         bytes -= size;
         const evidenceId = diffEvidence(ledger, file);
         initialDiffIds.set(file.path, evidenceId);
+        const hints = light ? undefined : (scanWeakening ??= createTestWeakeningScanner(internal?.allDiffFiles ?? snapshot))(file);
         initial.push({ path: file.path, oldPath: file.oldPath, deleted: file.deleted, fragment: file.fragment,
-          evidenceId, diff, conditionalExits: light ? undefined : conditionalExits(file) });
+          evidenceId, diff, conditionalExits: light ? undefined : conditionalExits(file),
+          ...(hints ? { testWeakeningHints: hints } : {}) });
       }
     }
     const siblingOutline = light ? [] : await collectSiblingOutline(core, preview, signal);
@@ -212,6 +217,7 @@ export async function runSingleReview(
       + (!light && core.some(changesSharedState) ? sharedStateCheck : '')
       + (initial.some(f => f.conditionalExits) ? 'Check conditionalExits (sampled head lines). Identify the operation each exit skips. Does the condition outlive the reason to skip? '
         + 'Compare first use, repeated calls and re-entry with retained state. Distinguish availability from actual consumption. Check who performs the skipped work and cite code.\n' : '')
+      + (initial.some(f => f.testWeakeningHints) ? 'Check testWeakeningHints (newly added .skip or tautological assertions in JS/TS tests). Report only if it masks an unverified regression alongside changed behavior; ignore intentional skips with tracked rationale.\n' : '')
       + (context ? `Trusted background (verify against source):\n${context}\n` : '')
       + (prior ? reReviewUserNote(prior, options.lang) : '');
     const payload = redactPayload({ symbolHints, files: coverage, initial, pending: [...pending], deferred, siblingOutline, danglingRefs,
@@ -463,7 +469,7 @@ export async function runSingleReview(
   }
   for (const [id, entry] of localLedger) {
     const target = !history && ledger.get(id)?.kind === 'diff' && ledger.get(id)?.refs[0]?.path === entry.refs[0]?.path ? id : 'L-' + id;
-    for (const f of findings) if (f.category === 'secret_leak' && f.evidenceIds.includes(id)) f.evidenceIds = [target];
+    for (const f of local) if (f.evidenceIds.includes(id)) f.evidenceIds = [target];
     ledger.set(target, entry);
   }
   const unique = deduplicate(findings);

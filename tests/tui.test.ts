@@ -388,7 +388,7 @@ test('interactive() pairs 1049h/1049l on cold boot, onboarding prompt, review se
 test('focus-aware hints cover 60x15 Move, 40x12 Exit/Back, non-Git repo guidance and status preservation', async () => {
   for (const isGit of [true, false]) {
     const repo = { ...sampleRepo, isGit };
-    for (const [cols, rows, headerRows] of [[94, 30, 6], [80, 24, 6], [80, 23, 2], [60, 15, 2], [40, 12, 2]] as const) {
+    for (const [cols, rows, _headerRows] of [[94, 30, 6], [80, 24, 6], [80, 23, 2], [60, 15, 2], [40, 12, 2]] as const) {
       let step = 0;
       await selectAction({ apiKey: 'fixture-key' }, async () => assert.fail(), () => {}, {
         repo,

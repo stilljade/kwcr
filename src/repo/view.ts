@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { constants, lstatSync, realpathSync } from 'node:fs';
 import { lstat, mkdtemp, open, readlink, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, posix, sep, win32 } from 'node:path';
+import { dirname, join, posix, win32 } from 'node:path';
 import { hasCoverageGap, type FileDiff, type Side, type SourceView } from '../types.js';
 import { hash, localKeyLines, redactPayload, sensitive } from '../security/guard.js';
 import { git, gitBytes, gitDiff, gitLimit, gitOrderArgs, inventoryLimit, type GitOptions } from './git.js';

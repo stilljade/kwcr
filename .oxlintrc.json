@@ -1,0 +1,7 @@
+{
+  "rules": {
+    "eslint/no-control-regex": "off",
+    "eslint/no-useless-escape": "off",
+    "unicorn/prefer-string-starts-ends-with": "off"
+  }
+}

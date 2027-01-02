@@ -10,11 +10,11 @@ import { loadConfig, saveConfig } from '../src/config.js';
 import { deepseek, emptyUsage, fetchBalance } from '../src/llm/deepseek.js';
 import { classify, renderDiff, workingPatch } from '../src/repo/diff.js';
 import { createSource } from '../src/repo/view.js';
-import { evidenceFor, review } from '../src/review/loop.js';
+import { review } from '../src/review/loop.js';
 import { definitions, diffEvidence, invoke, type Draft, type Ledger } from '../src/review/tools.js';
 import { verify } from '../src/review/verify.js';
 import { redactText, sanitizeOutbound, secrets, sensitive } from '../src/security/guard.js';
-import { hasCoverageGap, type Finding, type ModelClient, type StopReason, type ToolCall } from '../src/types.js';
+import { hasCoverageGap, type Finding, type StopReason, type ToolCall } from '../src/types.js';
 
 const call = (id: string, name: string, args: unknown): ToolCall => ({ id, name, arguments: JSON.stringify(args) });
 const submit = (findings: Draft[] = [], id = 'submit') => call(id, 'submit_review', { findings, summary: '完成审查' });

@@ -33,7 +33,7 @@ test('consent, endpoint priority, redirects, timeout and silent failures', async
   process.env = { PATH: env.PATH };
   t.after(() => { process.env = env; });
   const calls: string[] = [];
-  const fetch = t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (url: string, _init: RequestInit) => {
     calls.push(url);
     return new Response(null, { status: 500 });
   });

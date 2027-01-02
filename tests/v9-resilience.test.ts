@@ -297,7 +297,7 @@ test('V10-P1 all 26 shards run and report consecutive completions without trunca
   assert.deepEqual(result.coverage, files.map(({ path, status }) => ({ path, status })));
   assert.equal(events[0].shard, 2);
   assert.deepEqual(events.map(e => e.shard).sort((a, b) => a - b), Array.from({ length: 26 }, (_, i) => i + 1));
-  assert.deepEqual(events.map(({ shard, ...rest }) => rest), Array.from({ length: 26 }, (_, i) => ({
+  assert.deepEqual(events.map(({ shard: _shard, ...rest }) => rest), Array.from({ length: 26 }, (_, i) => ({
     total: 26, completed: i + 1, status: 'COMPLETE', verifiedFindings: [],
   })));
 });

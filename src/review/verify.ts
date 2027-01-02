@@ -176,8 +176,146 @@ export async function verify(drafts: Draft[], files: FileDiff[], source: SourceV
   }
   return findings;
 }
+
+const jsTsExtension = /\.[cm]?[jt]sx?$/i;
+const nonTestDir = /(?:^|\/)(?:docs?|docs_src|examples?|fixtures?|__fixtures__|mocks?|__mocks__|third_party|third-party|vendor|vendored)\//i;
+const testFileName = /(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+const testDirectory = /(?:^|\/)(?:__tests__|tests?|e2e|spec)\//i;
+
+export function isJsTsTestFile(path: string): boolean {
+  if (!jsTsExtension.test(path) || nonTestDir.test(path)) return false;
+  return testFileName.test(path) || testDirectory.test(path);
+}
+
+type StripState = { block: boolean; template: boolean };
+
+function stripLine(text: string, state: StripState): string {
+  if (!state.block && !state.template && /^\s*\*(?:\s|$|\/)/.test(text)) return '';
+  let out = '', i = 0;
+  const length = text.length;
+  while (i < length) {
+    if (state.block) {
+      const end = text.indexOf('*/', i);
+      if (end < 0) return out;
+      state.block = false;
+      i = end + 2;
+      continue;
+    }
+    if (state.template) {
+      while (i < length) {
+        const ch = text[i++];
+        if (ch === '\\') { i++; continue; }
+        if (ch === '`') { state.template = false; break; }
+      }
+      continue;
+    }
+    const ch = text[i];
+    if (ch === '/' && text[i + 1] === '/') break;
+    if (ch === '/' && text[i + 1] === '*') { state.block = true; i += 2; continue; }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i++;
+      let closed = false;
+      while (i < length) {
+        const current = text[i++];
+        if (current === '\\') { i++; continue; }
+        if (current === quote) { closed = true; break; }
+      }
+      if (quote === '`' && !closed) state.template = true;
+      out += '""';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+export function stripJsStringsAndComments(file: FileDiff): { head: Map<number, string>; base: Map<number, string> } {
+  const head = new Map<number, string>(), base = new Map<number, string>();
+  let headState: StripState = { block: false, template: false }, baseState: StripState = { block: false, template: false };
+  let lastHead: number | undefined, lastBase: number | undefined;
+  for (const row of file.lines) {
+    if (row.kind !== '-' && row.head !== undefined) {
+      if (lastHead !== undefined && row.head !== lastHead + 1) headState = { block: false, template: false };
+      lastHead = row.head;
+      head.set(row.head, stripLine(row.text, headState));
+    }
+    if (row.kind !== '+' && row.base !== undefined) {
+      if (lastBase !== undefined && row.base !== lastBase + 1) baseState = { block: false, template: false };
+      lastBase = row.base;
+      base.set(row.base, stripLine(row.text, baseState));
+    }
+  }
+  return { head, base };
+}
+
+const focusedCall = /(?<![\w$.])((?:test|it|describe|suite|context|specify|bench)(?:\.(?:concurrent|sequential|serial))?\.only)\s*\(/;
+const skippedCall = /(?<![\w$.])(?:(?:test|it|describe|suite|context|specify|bench)(?:\.(?:concurrent|sequential|serial))?\.skip|(?:xit|xtest|xdescribe))\s*\(/;
+const tautologicalExpect = /(?<![\w$.])expect\s*\(\s*(true|false|null|undefined|0|1)\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)/;
+const tautologicalAssertEqual = /(?<![\w$.])assert\s*\.\s*(?:equal|strictEqual|deepEqual|deepStrictEqual)\s*\(\s*(true|false|null|undefined|0|1)\s*,\s*\1\s*\)/;
+const tautologicalAssertOk = /(?<![\w$.])assert(?:\.ok)?\s*\(\s*true\s*\)/;
+
+const onlyCall = (code: string): string | undefined => focusedCall.exec(code)?.[1];
+const weakeningCall = (code: string): true | undefined =>
+  skippedCall.test(code) || tautologicalExpect.test(code) || tautologicalAssertEqual.test(code) || tautologicalAssertOk.test(code)
+    ? true : undefined;
+const strippedKey = (code: string) => code.trim().replace(/\s+/g, ' ');
+
+function removalCounts<T>(allFiles: readonly FileDiff[], detect: (code: string) => T | undefined): Map<string, number> {
+  const removed = new Map<string, number>();
+  for (const candidate of allFiles) {
+    if (candidate.status !== 'checked' || !isJsTsTestFile(candidate.oldPath ?? candidate.path)) continue;
+    const { base } = stripJsStringsAndComments(candidate);
+    for (const row of candidate.lines) {
+      if (row.kind !== '-' || row.base === undefined) continue;
+      const code = base.get(row.base);
+      if (code === undefined || detect(code) === undefined) continue;
+      const key = strippedKey(code);
+      removed.set(key, (removed.get(key) ?? 0) + 1);
+    }
+  }
+  return removed;
+}
+
+function addedHits<T>(file: FileDiff, removed: Map<string, number>, detect: (code: string) => T | undefined, limit?: number) {
+  const { head } = stripJsStringsAndComments(file);
+  const hits: { head: number; text: string; value: T }[] = [];
+  for (const row of file.lines) {
+    if (row.kind !== '+' || row.head === undefined) continue;
+    const code = head.get(row.head);
+    if (code === undefined) continue;
+    const value = detect(code);
+    if (value === undefined) continue;
+    const key = strippedKey(code);
+    const count = removed.get(key) ?? 0;
+    if (count > 0) {
+      removed.set(key, count - 1);
+      continue;
+    }
+    hits.push({ head: row.head, text: row.text, value });
+    if (limit !== undefined && hits.length >= limit) break;
+  }
+  return hits;
+}
+
+export function createTestWeakeningScanner(allFiles: readonly FileDiff[]) {
+  let removed: Map<string, number> | undefined;
+  return (file: FileDiff): number[] | undefined => {
+    if (file.status !== 'checked' || file.deleted || !isJsTsTestFile(file.path)) return undefined;
+    removed ??= removalCounts(allFiles, weakeningCall);
+    const hits = addedHits(file, removed, weakeningCall, 20);
+    return hits.length ? hits.map(hit => hit.head) : undefined;
+  };
+}
+
+export function testWeakeningHints(file: FileDiff, allFiles: readonly FileDiff[] = [file]): number[] | undefined {
+  return createTestWeakeningScanner(allFiles)(file);
+}
+
 export function localFindings(files: FileDiff[], ledger: Ledger): Finding[] {
   const findings: Finding[] = [];
+  const removedOnly = removalCounts(files, onlyCall);
   for (const file of files) {
     if (file.status !== 'checked' && !file.localKeys?.length) continue;
     let evidenceId: string | undefined;
@@ -207,6 +345,22 @@ export function localFindings(files: FileDiff[], ledger: Ledger): Finding[] {
         removed ??= new Set(file.lines.flatMap(r => r.kind === '-' ? secrets(r.text, file.oldPath ?? file.path) : []));
         if (!removed.has(match)) record(row.head, redactText(row.text), hash(match).slice(0, 16));
       }
+    }
+    if (file.deleted || !isJsTsTestFile(file.path)) continue;
+    for (const { head, text, value } of addedHits(file, removedOnly, onlyCall)) {
+      const anchor: CodeAnchor = { path: file.path, side: 'head', startLine: head, endLine: head, code: redactText(text) };
+      const draft: Omit<Finding, 'id' | 'status'> = {
+        category: 'logic_null_bounds', symbolOrKey: value, severity: 'P2', attribution: 'introduced',
+        triggerAnchor: anchor, impactAnchor: anchor, evidenceIds: [evidenceId ??= diffEvidence(ledger, file)],
+        title: 'Focused test (.only) added',
+        change: 'The diff adds a focused test call (.only) in a JS/TS test file.',
+        trigger: 'The test suite runs with this focused call committed.',
+        impact: 'Other tests in the file or suite are skipped silently.',
+        regression: 'The added line introduces a test focus filter not present in base.',
+        guardCheck: { checked: false, evidenceIds: [], note: 'Detected locally from the added line.' },
+        recommendation: 'Remove .only so the full test suite executes.',
+      };
+      findings.push({ ...draft, id: fingerprintId(draft), status: 'verified' });
     }
   }
   return findings;
@@ -258,7 +412,7 @@ function duplicatesSecret(finding: Finding, secretLines: CodeAnchor[]) {
     && ![title, change, trigger, impact, regression].some(text => independentVulnerability.test(text));
 }
 
-type Entry = { item: Finding; id: string };
+type Entry = { item: Finding; id: string; index: number };
 
 function resolveCollisions(base: string, bucket: Entry[], used: Set<string>) {
   if (bucket.length < 2) return;
@@ -281,15 +435,32 @@ function resolveCollisions(base: string, bucket: Entry[], used: Set<string>) {
   }
 }
 
+function canonicalOrder(a: Entry, b: Entry) {
+  const x = a.item, y = b.item;
+  return verifiedFirst(x, y)
+    || x.severity.localeCompare(y.severity)
+    || compareAnchor(x.triggerAnchor, y.triggerAnchor)
+    || compareAnchor(x.impactAnchor, y.impactAnchor)
+    || compareText(triggerCode(x), triggerCode(y))
+    || compareText(x.category, y.category)
+    || compareText(x.symbolOrKey, y.symbolOrKey)
+    || compareText(x.id, y.id)
+    || compareText(x.title, y.title)
+    || compareText(x.recommendation, y.recommendation)
+    || a.index - b.index;
+}
+
 export function deduplicate(findings: Finding[]): Finding[] {
   const secretLines = findings
     .filter(item => item.category === 'secret_leak' && item.status === 'verified' && item.severity === 'P0')
     .map(item => item.triggerAnchor);
-  const ordered = findings.slice().sort((a, b) => verifiedFirst(a, b) || a.severity.localeCompare(b.severity));
+  const ordered = findings
+    .map((item, index) => ({ item, id: '', index }))
+    .sort(canonicalOrder);
   const unique: Entry[] = [];
   const buckets = new Map<string, Entry[]>();
 
-  for (const finding of ordered) {
+  for (const { item: finding, index } of ordered) {
     if (duplicatesSecret(finding, secretLines)) continue;
     const { triggerAnchor, impactAnchor, category, id } = finding;
     const base = category !== 'secret_leak' && /^[a-f0-9]{24}$/.test(id) ? fingerprintId(finding) : id;
@@ -301,7 +472,7 @@ export function deduplicate(findings: Finding[]): Finding[] {
         && (keptId === base || nearOrOverlaps(item.impactAnchor, impactAnchor, 3))
       );
     if (duplicate) continue;
-    const entry = { item: finding, id: base };
+    const entry = { item: finding, id: base, index };
     unique.push(entry);
     if (!buckets.has(base)) buckets.set(base, []);
     buckets.get(base)!.push(entry);
@@ -310,6 +481,7 @@ export function deduplicate(findings: Finding[]): Finding[] {
   const used = new Set(buckets.keys());
   for (const [base, bucket] of buckets) resolveCollisions(base, bucket, used);
   return unique
-    .map(({ item, id }) => id === item.id ? item : { ...item, id })
-    .sort((a, b) => a.severity.localeCompare(b.severity));
+    .map(({ item, id, index }) => ({ item: id === item.id ? item : { ...item, id }, index }))
+    .sort((a, b) => a.item.severity.localeCompare(b.item.severity) || a.index - b.index)
+    .map(({ item }) => item);
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -20,7 +20,7 @@ import { deltaEstimate } from '../src/review/protocol.js';
 import { executeShardedReview, planShards, shardedReview, sizeCheckedDiffs } from '../src/review/shard.js';
 import { covers, definitions, type Draft } from '../src/review/tools.js';
 import { fingerprintId } from '../src/review/verify.js';
-import { categories, type CanonicalMessage, type FileDiff, type ModelClient, type StopReason, type ToolCall } from '../src/types.js';
+import { categories, type FileDiff, type ModelClient, type StopReason, type ToolCall } from '../src/types.js';
 
 const bin = fileURLToPath(new URL('../bin/kwcr.mjs', import.meta.url));
 const call = (id: string, name: string, args: unknown): ToolCall => ({ id, name, arguments: JSON.stringify(args) });

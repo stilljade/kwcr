@@ -53,7 +53,7 @@ test('Lane 0 clears only provably unreferenced deletions, promotes layout refere
       totalMatches: Number(hit), unavailablePaths: query === 'Unknown' ? ['pending'] : [], searchedScope: { side: 'head' }, truncated: false };
   };
 
-  const result = await review(source, { async complete(messages, tools, _s, _o, _a, _c, override) {
+  const result = await review(source, { async complete(messages, tools, _s, _o, _a, _c, _override) {
     const data = payload(messages);
     assert(!JSON.stringify(messages).includes(synthetic.secret));
     assert.equal(tools.length, 5);

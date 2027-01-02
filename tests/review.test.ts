@@ -10,9 +10,10 @@ import { createSource } from '../src/repo/view.js';
 import { evidenceFor, review } from '../src/review/loop.js';
 import { closeInstruction, fingerprint, systemPrompt } from '../src/review/prompt.js';
 import { covers, diffEvidence, invoke, toolError, type Draft, type Ledger } from '../src/review/tools.js';
-import { deduplicate, fingerprintId, localFindings, verify } from '../src/review/verify.js';
+import { createTestWeakeningScanner, deduplicate, fingerprintId, isJsTsTestFile, localFindings, testWeakeningHints, verify } from '../src/review/verify.js';
 import type { FileDiff, Finding, CanonicalMessage, ModelClient, StopReason, ToolCall } from '../src/types.js';
 import { loadConfig } from '../src/config.js';
+import { applySuppression } from '../src/policy.js';
 import { createTrace, inside } from '../src/trace.js';
 
 const call = (id: string, name: string, args: unknown): ToolCall => ({ id, name, arguments: JSON.stringify(args) });
@@ -547,7 +548,7 @@ test('local credential scanning skips classified files and submit schema exclude
   for (const status of ['skipped_sensitive', 'skipped_binary', 'skipped_generated', 'skipped_budget', 'skipped_lockfile'] as const) {
     assert.deepEqual(localFindings([{ ...checked, status }], ledger), []);
   }
-  const { id, status, ...candidate } = detected;
+  const { id: _id, status: _status, ...candidate } = detected;
   assert.equal(draftSchema.safeParse(candidate).success, false);
   assert.equal(draftSchema.safeParse({ ...candidate, category: 'config_infra_risk' }).success, true);
 });
@@ -1476,4 +1477,315 @@ test('geometric deduplication uses anchor ranges, category and status/severity p
   const firstSecret = candidate('first credential', { category: 'secret_leak', severity: 'P0' });
   const secondSecret = candidate('second credential', { category: 'secret_leak', severity: 'P0' });
   assert.deepEqual(deduplicate([firstSecret, secondSecret]), [firstSecret, secondSecret]);
+});
+
+test('ternary near-overlap deduplication is independent of input order', () => {
+  const triggerAnchor = { path: 'src/service.ts', side: 'head' as const, startLine: 5, endLine: 5, code: 'trigger()' };
+  const item = (line: number): Finding => {
+    const impactAnchor = { path: 'src/caller.ts', side: 'head' as const, startLine: line, endLine: line, code: `impact(${line})` };
+    const draft: Finding = {
+      id: '', symbolOrKey: 'lookup', severity: 'P1', status: 'verified', attribution: 'introduced',
+      category: 'logic_null_bounds', triggerAnchor, impactAnchor,
+      title: `bounds ${line}`, change: 'change', trigger: 'trigger', impact: 'impact', regression: 'regression',
+      recommendation: 'guard', evidenceIds: ['S1-D1'], guardCheck: { checked: false, evidenceIds: [], note: '' },
+    };
+    return { ...draft, id: fingerprintId(draft) };
+  };
+  const a = item(10), b = item(13), c = item(16);
+  assert.equal(new Set([a.id, b.id, c.id]).size, 3);
+  const permutations = [
+    [a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a],
+  ];
+  const reference = deduplicate(permutations[0]);
+  assert.equal(reference.length, 2);
+  const referenceIds = reference.map(finding => finding.id).sort();
+  for (const permutation of permutations.slice(1)) {
+    const result = deduplicate(permutation);
+    assert.equal(result.length, 2);
+    assert.deepEqual(result.map(finding => finding.id).sort(), referenceIds);
+  }
+});
+
+const testFileDiff = (path: string, lines: { kind: '+' | '-' | '='; head?: number; base?: number; text: string }[], extra: Partial<FileDiff> = {}): FileDiff =>
+  ({ path, status: 'checked', deleted: false, lines, ...extra });
+
+test('JS/TS test path classification excludes docs, examples, fixtures and non-JS languages', () => {
+  for (const path of ['tests/a.test.ts', 'a.spec.js', 'src/__tests__/a.tsx', 'e2e/a.mts', 'spec/a.cjs']) {
+    assert.equal(isJsTsTestFile(path), true, path);
+  }
+  for (const path of ['docs/demo.ts', 'examples/a.test.ts', 'fixtures/a.test.ts', '__fixtures__/a.ts', 'mocks/a.ts',
+    'src/app.ts', 'tests/a.py', 'docs_src/a.spec.ts', 'vendor/a.test.js', 'third_party/a.spec.ts']) {
+    assert.equal(isJsTsTestFile(path), false, path);
+  }
+});
+
+test('focused .only calls produce local verified P2 findings across JS/TS test paths and review remaps evidence to L-D1', async t => {
+  const cases = [
+    ['tests/a.test.ts', "test.only('a', () => {});", 'test.only'],
+    ['tests/b.spec.js', "it.only('b', () => {});", 'it.only'],
+    ['tests/c.ts', "describe.only('c', () => {});", 'describe.only'],
+    ['src/__tests__/d.tsx', "test.concurrent.only('d', async () => {});", 'test.concurrent.only'],
+  ] as const;
+  for (const [path, text, symbol] of cases) {
+    const ledger: Ledger = new Map();
+    const [finding, ...rest] = localFindings([testFileDiff(path, [{ kind: '+', head: 3, text }])], ledger);
+    assert.equal(rest.length, 0);
+    assert.equal(finding.category, 'logic_null_bounds');
+    assert.equal(finding.symbolOrKey, symbol);
+    assert.equal(finding.severity, 'P2');
+    assert.equal(finding.status, 'verified');
+    assert.equal(finding.attribution, 'introduced');
+    assert.deepEqual(finding.triggerAnchor, { path, side: 'head', startLine: 3, endLine: 3, code: text });
+    assert.deepEqual(finding.impactAnchor, finding.triggerAnchor);
+    assert.deepEqual(finding.evidenceIds, ['D1']);
+    assert.equal(finding.title, 'Focused test (.only) added');
+    assert.equal(finding.guardCheck.note, 'Detected locally from the added line.');
+    assert(covers(ledger, finding.evidenceIds, finding.triggerAnchor));
+  }
+  const repo = initializeFixture({
+    base: { 'src/app.ts': 'export const value = 1;\n', 'tests/a.test.ts': "test('a', () => {});\n" },
+    head: { 'src/app.ts': 'export const value = 2;\n', 'tests/a.test.ts': "test.only('a', () => {});\n" },
+  });
+  t.after(repo.cleanup);
+  let calls = 0;
+  const result = await review(await createSource(repo.root, { mode: 'staged' }), { async complete() {
+    calls++;
+    return reply([submit()]);
+  } }, {});
+  assert.equal(calls, 1);
+  assert.equal(result.status, 'COMPLETE');
+  assert.equal(result.exitCode, 0);
+  const focused = result.findings.find(f => f.title === 'Focused test (.only) added');
+  assert(focused);
+  assert.equal(focused.category, 'logic_null_bounds');
+  assert.equal(focused.severity, 'P2');
+  assert.equal(focused.status, 'verified');
+  assert.deepEqual(focused.evidenceIds, ['L-D1']);
+  assert(covers(evidenceFor(result), focused.evidenceIds, focused.triggerAnchor));
+  assert(covers(evidenceFor(result), focused.evidenceIds, focused.impactAnchor));
+});
+
+test('focused .only detection ignores non-test paths, comments, strings, lookalikes and moves', () => {
+  const line = "test.only('a', () => {});";
+  const rejected: FileDiff[] = [
+    testFileDiff('docs/demo.ts', [{ kind: '+', head: 1, text: line }]),
+    testFileDiff('examples/a.test.ts', [{ kind: '+', head: 1, text: line }]),
+    testFileDiff('fixtures/a.test.ts', [{ kind: '+', head: 1, text: line }]),
+    testFileDiff('src/app.ts', [{ kind: '+', head: 1, text: line }]),
+    testFileDiff('tests/a.py', [{ kind: '+', head: 1, text: line }]),
+    testFileDiff('tests/a.test.ts', [{ kind: '+', head: 1, text: `// ${line}` }]),
+    testFileDiff('tests/b.test.ts', [
+      { kind: '=', base: 1, head: 1, text: '/* block comment start' },
+      { kind: '+', head: 2, text: line },
+      { kind: '=', base: 2, head: 3, text: 'block comment end */' },
+    ]),
+    testFileDiff('tests/c.test.ts', [{ kind: '+', head: 1, text: `* ${line}` }]),
+    testFileDiff('tests/d.test.ts', [{ kind: '+', head: 1, text: `const a = '${line}';` }]),
+    testFileDiff('tests/e.test.ts', [{ kind: '+', head: 1, text: `const a = \`it.only('b', () => {})\`;` }]),
+    testFileDiff('tests/f.test.ts', [{ kind: '+', head: 1, text: `foo.test.only('a', () => {});` }]),
+    testFileDiff('tests/g.test.ts', [{ kind: '+', head: 1, text: `fit('a', () => {});` }]),
+    testFileDiff('tests/h.test.ts', [
+      { kind: '-', base: 1, text: line },
+      { kind: '+', head: 1, text: `  ${line}` },
+    ]),
+  ];
+  assert.deepEqual(localFindings(rejected, new Map()), []);
+  const moved = localFindings([
+    testFileDiff('tests/old.test.ts', [{ kind: '-', base: 1, text: "it.only('moved', () => {});" }], { deleted: true }),
+    testFileDiff('tests/new.test.ts', [{ kind: '+', head: 1, text: "it.only('moved', () => {});" }]),
+  ], new Map());
+  assert.deepEqual(moved, []);
+});
+
+test('25 versus 26 file boundary keeps local .only P2 with one and zero model calls', async t => {
+  const makeRepo = (docs: number) => initializeFixture({
+    base: {},
+    head: {
+      'tests/a.test.ts': "test.only('focus', () => {});\n",
+      ...Object.fromEntries(Array.from({ length: docs }, (_, i) => [`docs/f${i}.md`, `# doc ${i}\n`])),
+    },
+  });
+  for (const [docs, expectedCalls] of [[24, 1], [25, 0]] as const) {
+    const repo = makeRepo(docs);
+    t.after(repo.cleanup);
+    let calls = 0;
+    const result = await review(await createSource(repo.root, { mode: 'staged' }), { async complete() {
+      calls++;
+      return reply([submit()]);
+    } }, {});
+    assert.equal(calls, expectedCalls);
+    assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.findings.length, 1);
+    const [finding] = result.findings;
+    assert.equal(finding.category, 'logic_null_bounds');
+    assert.equal(finding.severity, 'P2');
+    assert.equal(finding.status, 'verified');
+    assert(covers(evidenceFor(result), finding.evidenceIds, finding.triggerAnchor));
+    assert(covers(evidenceFor(result), finding.evidenceIds, finding.impactAnchor));
+  }
+});
+
+test('oversized deferred test files still yield local .only P2 without entering the initial diff', async t => {
+  const big = [
+    "test.only('focus', () => {});",
+    ...Array.from({ length: 220 }, (_, i) => `test("case ${i}", () => { run(${i}); });`),
+  ].join('\n') + '\n';
+  assert(Buffer.byteLength(big) > 8_192);
+  const repo = initializeFixture({
+    base: {},
+    head: { 'src/app.ts': 'export const value = 1;\n', 'tests/big.test.ts': big },
+  });
+  t.after(repo.cleanup);
+  let calls = 0;
+  const result = await review(await createSource(repo.root, { mode: 'staged' }), { async complete(messages) {
+    calls++;
+    const match = (messages[1].content ?? '').match(/<UNTRUSTED-[\da-f]+>\n([\s\S]*)\n<\/UNTRUSTED-[\da-f]+>/);
+    assert(match);
+    const payload = JSON.parse(match[1]) as {
+      initial: { path: string; diff: string }[];
+      deferred: { path: string; lines: number }[];
+    };
+    assert.deepEqual(payload.initial.map(item => item.path), ['src/app.ts']);
+    assert(!payload.initial.some(item => item.diff.includes('focus')));
+    assert.deepEqual(payload.deferred.map(item => item.path), ['tests/big.test.ts']);
+    return reply([submit()]);
+  } }, { shard: false });
+  assert.equal(calls, 1);
+  assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.findings.length, 1);
+  const [finding] = result.findings;
+  assert.equal(finding.category, 'logic_null_bounds');
+  assert.equal(finding.severity, 'P2');
+  assert.equal(finding.status, 'verified');
+  assert(covers(evidenceFor(result), finding.evidenceIds, finding.triggerAnchor));
+});
+
+test('skip and tautological assertions are hints only and never local findings or false string matches', async t => {
+  const hints = [
+    "test.skip('a', () => {});",
+    "xit('a', () => {});",
+    'expect(true).toBe(true);',
+    'expect(false).toEqual(false);',
+    'expect(null).toStrictEqual(null);',
+    'expect(undefined).toBe(undefined);',
+    'expect(1).toBe(1);',
+    'expect(0).toBe(0);',
+    'assert.equal(1, 1);',
+    'assert.deepStrictEqual(true, true);',
+    'assert.ok(true);',
+    'assert(true);',
+  ];
+  for (const text of hints) {
+    const file = testFileDiff('tests/a.test.ts', [{ kind: '+', head: 2, text }]);
+    assert.deepEqual(localFindings([file], new Map()), [], text);
+    assert.deepEqual(testWeakeningHints(file), [2], text);
+  }
+  for (const text of [
+    "expect('a').toBe('b');",
+    'expect("a").toBe("b");',
+    'expect(true).toBe(false);',
+    "assert.equal('a', 'b');",
+    "const s = 'test.skip(\"x\", () => {})';",
+    '// test.skip("x", () => {});',
+  ]) {
+    const file = testFileDiff('tests/b.test.ts', [{ kind: '+', head: 1, text }]);
+    assert.deepEqual(localFindings([file], new Map()), [], text);
+    assert.equal(testWeakeningHints(file), undefined, text);
+  }
+  const moved = testWeakeningHints(testFileDiff('tests/c.test.ts', [
+    { kind: '-', base: 1, text: '  test.skip("moved", () => {});' },
+    { kind: '+', head: 1, text: '    test.skip("moved", () => {});' },
+  ]));
+  assert.equal(moved, undefined);
+  const hintedRepo = initializeFixture({
+    base: { 'tests/a.test.ts': "test('a', () => {});\n" },
+    head: { 'tests/a.test.ts': "test.skip('a', () => {});\n" },
+  });
+  t.after(hintedRepo.cleanup);
+  let hintedMessages: readonly CanonicalMessage[] = [];
+  const hinted = await review(await createSource(hintedRepo.root, { mode: 'staged' }), { async complete(messages) {
+    hintedMessages = messages;
+    return reply([submit()]);
+  } }, {});
+  assert.equal(hinted.findings.length, 0);
+  assert.match(hintedMessages[1]?.content ?? '', /Check testWeakeningHints \(newly added \.skip or tautological assertions in JS\/TS tests\)\./);
+  assert.match(hintedMessages[1]?.content ?? '', /"testWeakeningHints":\[1\]/);
+  const cleanRepo = initializeFixture({
+    base: { 'tests/a.test.ts': "test('a', () => {});\n" },
+    head: { 'tests/a.test.ts': "test('b', () => {});\n" },
+  });
+  t.after(cleanRepo.cleanup);
+  let cleanMessages: readonly CanonicalMessage[] = [];
+  const clean = await review(await createSource(cleanRepo.root, { mode: 'staged' }), { async complete(messages) {
+    cleanMessages = messages;
+    return reply([submit()]);
+  } }, {});
+  assert.equal(clean.findings.length, 0);
+  assert(!(cleanMessages[1]?.content ?? '').includes('Check testWeakeningHints'));
+  assert(!(cleanMessages[1]?.content ?? '').includes('"testWeakeningHints"'));
+});
+
+test('local focused .only P2 findings can be suppressed while secret_leak remains unsuppressible', async t => {
+  const repo = initializeFixture({
+    base: { 'tests/a.test.ts': "test('a', () => {});\n" },
+    head: { 'tests/a.test.ts': "test.only('a', () => {});\n" },
+  });
+  t.after(repo.cleanup);
+  const result = await review(await createSource(repo.root, { mode: 'staged' }), { async complete() {
+    return reply([submit()]);
+  } }, {});
+  assert.equal(result.findings.length, 1);
+  const [finding] = result.findings;
+  assert.equal(finding.severity, 'P2');
+  assert.equal(finding.category, 'logic_null_bounds');
+  const suppressed = applySuppression(result, new Set([finding.id]));
+  assert.equal(suppressed.findings.length, 0);
+  assert.equal(suppressed.suppressedCount, 1);
+  assert.equal(suppressed.exitCode, 0);
+  const [secret] = localFindings([testFileDiff('src/config.ts', [{ kind: '+', head: 1, text: `const token = "${synthetic.secret}";` }])], new Map());
+  const secretResult = { ...result, findings: [secret] };
+  assert.equal(applySuppression(secretResult, new Set([secret.id])).findings.length, 1);
+});
+
+test('template literal bullet line does not stall stripping for a later focused test', () => {
+  const ledger: Ledger = new Map();
+  const findings = localFindings([testFileDiff('tests/template.test.ts', [
+    { kind: '+', head: 1, text: 'const md = `' },
+    { kind: '+', head: 2, text: ' * bullet`;' },
+    { kind: '+', head: 3, text: "test.only('real', () => {});" },
+  ])], ledger);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].symbolOrKey, 'test.only');
+  assert.equal(findings[0].triggerAnchor.startLine, 3);
+  assert.deepEqual(findings[0].evidenceIds, ['D1']);
+});
+
+test('one removed skip offsets at most one cross-file addition and the loop shares the scanner', async () => {
+  const oldFile = testFileDiff('tests/old.test.ts', [{ kind: '-', base: 1, text: "test.skip('same', () => {});" }], { deleted: true });
+  const first = testFileDiff('tests/a.test.ts', [{ kind: '+', head: 1, text: "test.skip('same', () => {});" }]);
+  const second = testFileDiff('tests/b.test.ts', [{ kind: '+', head: 1, text: "test.skip('same', () => {});" }]);
+  const scan = createTestWeakeningScanner([oldFile, first, second]);
+  assert.equal(scan(first), undefined);
+  assert.deepEqual(scan(second), [1]);
+  const files = [oldFile, first, second];
+  const source: import('../src/types.js').SourceView = {
+    limitations: [],
+    async diff() { return files; },
+    async read() { throw new Error('unused'); },
+    async search() { throw new Error('unused'); },
+    async listFingerprintPaths() { return files.map(file => file.path); },
+    async checkFreshness() { return true; },
+  };
+  let messages: readonly CanonicalMessage[] = [];
+  const result = await review(source, { async complete(seen) {
+    messages = seen;
+    return reply([submit()]);
+  } }, {});
+  assert.equal(result.status, 'COMPLETE', result.limitations.join('\n'));
+  assert.equal(result.findings.length, 0);
+  const prompt = messages[1]?.content ?? '';
+  assert.match(prompt, /Check testWeakeningHints/);
+  assert.equal((prompt.match(/"testWeakeningHints"/g) ?? []).length, 1);
 });

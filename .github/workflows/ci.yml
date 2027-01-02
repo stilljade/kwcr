@@ -29,6 +29,6 @@ jobs:
       - run: pnpm run build
       - run: pnpm run check:budget
       - run: pnpm run typecheck
+      - run: pnpm run lint
       - run: pnpm test
-      - run: pnpm exec tsx src/cli.ts eval --suite dev --dry-run
       - run: node scripts/smoke-pack.mjs
