@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`kwcr` v1.3.1 · Node.js ≥20.19.0 · Git ≥2.45 · macOS / Linux / Windows · 1 runtime dependency · [MIT](LICENSE)
+`kwcr` v1.3.2 · Node.js ≥20.19.0 · Git ≥2.45 · macOS / Linux / Windows · 1 runtime dependency · [MIT](LICENSE)
 
 **Review a Git change and check the evidence.** KWCR verifies the model’s citations against source lines, shows where a regression starts and where it matters, and returns a CI exit code.
 

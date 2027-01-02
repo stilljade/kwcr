@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`kwcr` v1.3.1 · Node.js ≥20.19.0 · Git ≥2.45 · macOS / Linux / Windows · 1 个生产依赖 · [MIT](LICENSE)
+`kwcr` v1.3.2 · Node.js ≥20.19.0 · Git ≥2.45 · macOS / Linux / Windows · 1 个生产依赖 · [MIT](LICENSE)
 
 **审查 Git 变更，核对每一条证据。** KWCR 回到源码核验模型引用，标出问题从哪一行引入、在哪里造成影响，再用退出码告诉 CI 能否放行。
 

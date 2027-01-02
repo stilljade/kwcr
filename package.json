@@ -1,6 +1,6 @@
 {
   "name": "@stilljade/kwcr",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Physically read-only, evidence-verified Git code review CLI agent with a single runtime dependency.",
   "license": "MIT",
   "publishConfig": {
@@ -55,7 +55,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
-    "fast-check": "^5.0.1",
+    "fast-check": "^4.11.1",
     "oxlint": "^1.100.0",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0"
